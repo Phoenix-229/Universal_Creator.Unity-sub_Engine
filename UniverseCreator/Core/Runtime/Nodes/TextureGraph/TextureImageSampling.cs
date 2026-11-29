@@ -15,14 +15,21 @@ namespace UniverseCreator.Nodes
         {
             GraphExecutionGuard.RequireMainThread("Texture pixel content identity");
             if (texture == null) return PreparedRasterInputs.Hash(0, 0, null);
-            // Installed Unity 6000.5 CoreModule XML verifies both properties. Import/revision identity avoids full-image hashing/readback.
+            // Task 37: texture revision identity avoids full-image hashing and readback.
             ulong hash = PreparedRasterInputs.Hash(texture.width, texture.height, null);
             hash = PreparedRasterInputs.Mix(hash, texture.updateCount);
             hash = PreparedRasterInputs.Mix(hash, (uint)texture.format);
             hash = PreparedRasterInputs.Mix(hash, texture.isReadable ? 1U : 0U);
+#if UNITY_EDITOR
             string content = texture.imageContentsHash.ToString();
             for (int i = 0; i < content.Length; i++) hash = PreparedRasterInputs.Mix(hash, content[i]);
             return hash;
+#else
+            // Keep the complete session-local identity. Distinct live textures can have the same revision count.
+            ulong entityId = EntityId.ToULong(texture.GetEntityId());
+            hash = PreparedRasterInputs.Mix(hash, unchecked((uint)entityId));
+            return PreparedRasterInputs.Mix(hash, (uint)(entityId >> 32));
+#endif
         }
 
         internal static Color Sample(TextureImageProduct image, float u, float v, TextureFilterKind filter, TextureWrapKind wrap)

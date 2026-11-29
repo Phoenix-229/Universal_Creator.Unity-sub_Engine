@@ -28,11 +28,14 @@ namespace UniverseCreator.TerrainSystem
             internal Color[] SkyPixels; // UC-T08-14: one bounded reusable bake buffer; all texels share one exponent for linear interpolation.
             internal Material SkyMaterial;
             internal bool HasBaked, HasAdapted;
-            internal float ElevationDeg, Turbidity, Cloud, SkyTint, AdaptedEv;
+            internal float ElevationDeg, Turbidity, Cloud, SkyTint, MoonDiffuseLux, AdaptedEv;
             internal int AdaptedFrame = -1;
             internal int ActiveViews;
             internal SphericalHarmonicsL2 Ambient;
             internal SphericalHarmonicsL2 PreviousAmbient;
+            // UC repair 36: one fixed diffuse-meter sample per bounded view; never allocate during frame sampling.
+            internal readonly Vector3[] MeterNormals = { Vector3.up };
+            internal readonly Color[] MeterRadiance = new Color[1];
             internal float SkyBlend = 1;
             internal double SkyTransitionStarted;
             internal Texture2D CloudCookie;
@@ -185,12 +188,21 @@ namespace UniverseCreator.TerrainSystem
         // Below-horizon daylight is outside the retained Perez model's domain. Smoothly retire it through civil twilight.
         private static float DaySkyWeight(float elevationDeg) => Mathf.SmoothStep(0, 1, SunMoonRig.SunTwilightWeight01(elevationDeg));
 
-        /// <summary>Returns linear sky radiance for the captured clock/weather, including twilight and the explicit artistic night floor.</summary>
+        /// <summary>Returns linear sky radiance for the captured clock/weather, including twilight, diffuse moonlight and the artistic night floor.</summary>
         /// <param name="direction">World-space view direction; +Y is up.</param>
         /// <param name="atmosphere">Atmosphere derived from the same sample and lighting settings.</param>
         /// <param name="sample">Captured sun geometry, cloud state and artistic tint.</param>
         /// <returns>Nonnegative linear radiance in cd/m², before the shared exposure; used by the LUT and camera fog.</returns>
         internal Color SkyRadianceForSample(Vector3 direction, in AtmosphereState atmosphere, in EnvironmentSampleProduct sample)
+        {
+            float transmission = SkyModel.CloudTransmission01(atmosphere.cloudCoverCombined01);
+            float moonNormalLux = MoonNormalLux(atmosphere, sample.Clock, transmission, out _);
+            return SkyRadianceForSample(direction, atmosphere, sample,
+                MoonDiffuseRadiance(atmosphere, MoonDiffuseHorizontalLux(atmosphere, moonNormalLux)));
+        }
+
+        private Color SkyRadianceForSample(Vector3 direction, in AtmosphereState atmosphere,
+                                           in EnvironmentSampleProduct sample, Color moonDiffuse)
         {
             float day = DaySkyWeight(sample.Clock.elevationDeg), cover = atmosphere.cloudCoverCombined01;
             Color radiance = SkyModel.SkyRadiance(direction, atmosphere.sunDir, atmosphere.turbidity) * day +
@@ -201,12 +213,31 @@ namespace UniverseCreator.TerrainSystem
             radiance = Color.Lerp(radiance, new Color(luminance, luminance, luminance, 1), cover) *
                 Mathf.Lerp(1, LightingConstants.OvercastDayLux / LightingConstants.NoonClearSkyLux, cover);
             Color tint = sample.SkyTint >= 0 ? new Color(1, 0.85f, 0.65f) : new Color(0.65f, 0.85f, 1);
-            radiance *= Color.Lerp(Color.white, tint, Mathf.Clamp01(Mathf.Abs(sample.SkyTint)));
+            radiance = radiance * Color.Lerp(Color.white, tint, Mathf.Clamp01(Mathf.Abs(sample.SkyTint))) + moonDiffuse;
             radiance.a = 1;
             return radiance;
         }
 
-        private void BindSampleSkybox(LightingSampleCache cache, float exposure, bool allowCreate)
+        // UC repair 36: split the already attenuated incident light once. The disc has its own shader phase mask.
+        private float MoonNormalLux(in AtmosphereState atmosphere, in ClockState clock,
+                                    float cloudTransmission, out float fullMoonNormalLux)
+        {
+            fullMoonNormalLux = MoonLight.Intensity(90, 1, settings.moonIntensity) * atmosphere.moonBeamTransmission01;
+            return moonEnabled ? fullMoonNormalLux * clock.lunarIlluminatedFraction * cloudTransmission *
+                MoonLight.HorizonVisibility01(clock.lunarElevationDeg, settings.moonDiscSizeDeg) *
+                (1 - SunMoonRig.SunTwilightWeight01(clock.elevationDeg)) : 0;
+        }
+
+        private static float MoonDiffuseHorizontalLux(in AtmosphereState atmosphere, float moonNormalLux) =>
+            SkyLightSplit.DiffuseLux(moonNormalLux, atmosphere.cloudCoverCombined01) * Mathf.Max(0, atmosphere.moonDir.y);
+
+        // The retained sun-relative sky table uses uniform lunar fill. Integrating L*cos(theta) over a hemisphere gives pi*L.
+        private static Color MoonDiffuseRadiance(in AtmosphereState atmosphere, float moonDiffuseLux) =>
+            moonDiffuseLux > 0 ? ExposureModel.UnitLuminanceColor(atmosphere.moonColor) * (moonDiffuseLux / Mathf.PI) : Color.clear;
+
+        private static readonly int SkyGroundRadianceId = Shader.PropertyToID("_UCSkyGroundRadiance");
+
+        private void BindSampleSkybox(LightingSampleCache cache, float exposure, Color groundRadiance, bool allowCreate)
         {
             if (cache.SkyMaterial == null && allowCreate)
             {
@@ -218,6 +249,7 @@ namespace UniverseCreator.TerrainSystem
             cache.SkyMaterial.SetTexture(s_SkyLutId, cache.SkyLut); cache.SkyMaterial.SetFloat(s_SkyExposureId, exposure);
             cache.SkyMaterial.SetTexture(s_PreviousSkyLutId, cache.PreviousSkyLut != null ? cache.PreviousSkyLut : cache.SkyLut);
             cache.SkyMaterial.SetFloat(s_SkyBlendId, cache.SkyBlend);
+            cache.SkyMaterial.SetVector(SkyGroundRadianceId, (Vector4)groundRadiance);
             RenderSettings.skybox = cache.SkyMaterial;
         }
 

@@ -37,6 +37,7 @@ Shader "UniverseCreator/Skybox"
         _SkyExposure ("Sky exposure multiplier", Float) = 1.0
         [NoScaleOffset] _UCPreviousSkyLUT ("Previous sky table", 2D) = "black" {}
         _UCSkyBlend ("Sky transition weight", Float) = 1.0
+        [HideInInspector] _UCSkyGroundRadiance ("Exposed ground radiance", Vector) = (0, 0, 0, 0)
         [NoScaleOffset] _UCCloudNoise ("Cloud shape field", 2D) = "black" {} // UC-T08-08: explicit material binding for the existing shared cloud pass.
     }
 
@@ -66,6 +67,7 @@ Shader "UniverseCreator/Skybox"
             float4 _UCSunColor;      // rgb = sun disc colour
             float4 _UCMoonColor;     // rgb = moon disc colour, a = authoritative illuminated fraction
             float4 _UCSkyDiscParams; // x = sun half-angle, y = sun limb, z = moon half-angle, w = moon limb (radians)
+            float4 _UCSkyGroundRadiance;
             TEXTURE2D(_UCStars); SAMPLER(sampler_UCStars);
             float4x4 _UCWorldToEquatorial;
             float4 _UCStarParams; // x = exposed catalog radiance, y = captured turbidity, z = bounded air-path floor
@@ -126,6 +128,8 @@ Shader "UniverseCreator/Skybox"
                 float3 sunDir = _UCSunDir.xyz;
 
                 float3 sky = UCSampleSkyRadiance(dir);   // the one shared sky read (UC_Sky.hlsl)
+                // Task 37: ease below the horizon into illuminated distant ground over roughly six degrees.
+                sky = lerp(sky, max(_UCSkyGroundRadiance.rgb, 0.0), smoothstep(0.0, 0.1, -dir.y));
 
                 // UC celestial repair: no translation or world-size dependence; catalog stars rotate with the game sky.
                 if (_UCStarParams.x > 0.0 && dir.y > 0.0)
@@ -149,7 +153,16 @@ Shader "UniverseCreator/Skybox"
                 // Discs crossing the horizon disappear progressively; a below-horizon sky ray must not show either body.
                 float horizon = smoothstep(0.0, max(fwidth(dir.y), 1e-5), dir.y);
                 moon *= horizon; sun *= horizon;
-                // Circumsolar glow must not clip to a big white blob: cap the brightest channel, keep the hue.
+                // Task 37: a compact, display-only halo follows the visible disc. Opaque terrain covers this background pass.
+                float sunRadius = _UCSkyDiscParams.x;
+                if (sunRadius > 0.0)
+                {
+                    float halo = (1.0 - smoothstep(sunRadius, sunRadius * 6.0, length(dir - sunDir))) * horizon;
+                    float sunVisible = smoothstep(-sunRadius, sunRadius, sunDir.y);
+                    float discPeak = max(_UCSunColor.r, max(_UCSunColor.g, _UCSunColor.b));
+                    sky += _UCSunColor.rgb * (0.12 * halo * sunVisible / max(1.0, discPeak));
+                }
+                // Bound bright sky output without shifting its hue.
                 float skyPeak = max(sky.r, max(sky.g, sky.b));
                 sky *= min(1.0, 8.0 / max(skyPeak, 1e-5));
                 sky = lerp(sky, _UCMoonColor.rgb, moon);

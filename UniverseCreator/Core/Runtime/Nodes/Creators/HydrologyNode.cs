@@ -220,7 +220,7 @@ namespace UniverseCreator.Nodes.Creators
             float[] worldLevel = LakeFillNode.LakeSurface(solve, floor, sea, distribution.MinimumAreaM2,
                 distribution.MaximumAreaM2, maximumCount, out var report, stop);
             if (stop != null && stop.StopRequested) return null;
-            tile.AddPublication(new LakeDistributionGraphPublication(id + ":lakes", report));
+            LakeDistributionGraphPublication.Publish(tile, id + ":lakes", report, src, solve, worldLevel, null, stop);
 
             // Minimum, not bilinear: inside a body all four cells hold the same level so
             // the read is exactly flat, and at the rim it keeps the surface at its spill

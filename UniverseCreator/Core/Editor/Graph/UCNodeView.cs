@@ -456,7 +456,7 @@ namespace UniverseCreator.Editor.GraphUI
         /// </summary>
         private VisualElement BuildWidget(FieldInfo f)
         {
-            string label = ObjectNames.NicifyVariableName(f.Name);
+            string label = f.GetCustomAttribute<InspectorNameAttribute>()?.displayName ?? ObjectNames.NicifyVariableName(f.Name);
             Type t = f.FieldType;
 
             RangeAttribute range =

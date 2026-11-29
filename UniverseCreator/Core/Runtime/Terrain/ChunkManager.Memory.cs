@@ -78,6 +78,7 @@ namespace UniverseCreator.TerrainSystem
             chunk.appliedHeights = null; chunk.graphHeights = null; chunk.retainedScatter = null;
             chunk.graphScatterMemory?.Dispose(); chunk.graphScatterMemory = null; // UC-T05-03: pooled cells retire accepted companion payloads too.
             chunk.committedOutputMemory?.Dispose(); chunk.committedOutputMemory = null;
+            chunk.committedHeightsMemory?.Dispose(); chunk.committedHeightsMemory = null;
             chunk.committedPristineMemory?.Dispose(); chunk.committedPristineMemory = null;
             chunk.flatHeightsMemory?.Dispose(); chunk.flatHeightsMemory = null;
             if (chunk.ownsCommittedData)
@@ -103,6 +104,9 @@ namespace UniverseCreator.TerrainSystem
         {
             // UC-T02-06: only native data allocated by this manager belongs to its teardown; imported/adopted assets survive.
             CancelAll();
+#if UNITY_EDITOR
+            ReleaseAcceptedArchiveMemory(); // UC repair 37: a manager kept disabled can publish without receiving OnDisable.
+#endif
             if (wireframeMaterial != null)
             {
                 if (Application.isPlaying) Destroy(wireframeMaterial);

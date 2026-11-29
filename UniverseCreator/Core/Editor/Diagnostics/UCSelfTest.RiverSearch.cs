@@ -91,6 +91,7 @@ namespace UniverseCreator.Editor.Diagnostics
                 Mathf.Abs(cut[25] - cut[38]) < 1e-6f && mask[31] == 1,
                 "UC-T03-04 the production stamp has equal width at equal physical X/Z distances on a rectangular lattice.");
             TestRiverSearchChunkSampling();
+            TestSeededValleyCarve();
         }
 
         // Independent Bellman-Ford relaxation on tiny fixtures; no heap, touched-list or tracer code is reused.
@@ -130,6 +131,7 @@ namespace UniverseCreator.Editor.Diagnostics
         private sealed class SearchWorldField : CreatorNode
         {
             public bool sources;
+            public int valleyScenario;
             public override string NodeName => "Search world fixture";
             public override NodeCategory Category => NodeCategory.Creator;
             protected override void Create(Matrix matrix, TileData tile, StopToken stop)
@@ -140,8 +142,69 @@ namespace UniverseCreator.Editor.Diagnostics
                     {
                         float u = (matrix.worldPos.x + x * pixel.x - tile.fullWorldPos.x) / tile.fullWorldSize.x;
                         float v = (matrix.worldPos.z + z * pixel.y - tile.fullWorldPos.z) / tile.fullWorldSize.z;
-                        matrix.arr[z * matrix.rect.size.x + x] = sources ? (u < 0.1f && Mathf.Abs(v - 0.5f) < 0.08f ? 1f : 0f) : 1f - 0.95f * u;
+                        if (valleyScenario == 0)
+                        {
+                            matrix.arr[z * matrix.rect.size.x + x] = sources ? (u < 0.1f && Mathf.Abs(v - 0.5f) < 0.08f ? 1f : 0f) : 1f - 0.95f * u;
+                            continue;
+                        }
+                        int cx = Mathf.RoundToInt(u * 31), cz = Mathf.RoundToInt(v * 31);
+                        float value = .95f;
+                        if (sources) value = cx == 4 && cz == 16 ? 1f : 0f;
+                        else if (cx >= 28) value = .1f;
+                        else if (valleyScenario == 2 && cx >= 21 && cx <= 25 && Mathf.Abs(cz - 16) <= 2) value = .3f;
+                        else if (cz == 16 && cx >= 4)
+                            value = valleyScenario == 3 && cx == 12 ? .685f : .68f - Mathf.Max(0, cx - 15) * .004f;
+                        matrix.arr[z * matrix.rect.size.x + x] = value;
                     }
+            }
+        }
+
+        private static void TestSeededValleyCarve()
+        {
+            for (int scenario = 1; scenario <= 3; scenario++)
+            {
+                Graph graph = ScriptableObject.CreateInstance<Graph>();
+                TileData tile = null;
+                try
+                {
+                    var ground = new SearchWorldField { id = "valley-ground", valleyScenario = scenario };
+                    var seed = new SearchWorldField { id = "valley-seed", sources = true, valleyScenario = scenario };
+                    var river = new RiverSeedCourseNode { id = "valley-course", maxRivers = 1, solveResolution = 32,
+                        seaLevel = .2f, channelHalfWidthMetres = 5, floodplainMetres = 10, channelDepth = .04f,
+                        taperAlongCourse = true, mouthWidthMultiplier = 1, mouthDepthMultiplier = .1f };
+                    graph.nodes.AddRange(new Generator[] { ground, seed, river });
+                    graph.AddConnection(new Connection(ground.id, 0, river.id, 0));
+                    graph.AddConnection(new Connection(seed.id, 0, river.id, 1));
+                    graph.compiledPlan = CompiledGraphPlan.Build(graph);
+                    var evaluator = new GraphEvaluator(graph);
+                    var size = new Vector3(310, 600, 310);
+                    tile = SearchTile(evaluator, Vector3.zero, size, Vector3.zero, size, 32);
+                    Matrix output = (Matrix)evaluator.PullNode(river, 0, tile, null);
+                    Matrix original = (Matrix)evaluator.PullNode(ground, 0, tile, null);
+                    tile.FinishPublications();
+                    ChannelGraphPublication channels = tile.ChannelPublications()[0];
+                    int row = 16 * 32, lastDry = scenario == 2 ? 20 : 27;
+                    if (scenario == 3)
+                    {
+                        Check(!channels.HasChannelCoverage && FieldsIdentical(output.arr, original.arr),
+                            "Task 37 an isolated seeded hollow cannot cut across an uphill saddle to reach a different basin.");
+                        continue;
+                    }
+                    bool descending = channels.HalfWidth[row + 4] > 0f;
+                    for (int x = 4; x < lastDry; x++)
+                        descending &= channels.Downstream[row + x] == row + x + 1 &&
+                            output.arr[row + x + 1] <= output.arr[row + x] + 1e-6f;
+                    Check(descending && output.arr[row + 10] < original.arr[row + 10] &&
+                        channels.Downstream[row + lastDry] == -1 &&
+                        output.arr[row + lastDry + 1] == original.arr[row + lastDry + 1],
+                        "Task 37 seeded valley carves through level ground, keeps the bed from rising as depth tapers, and stops at " +
+                        (scenario == 2 ? "the inland lake." : "the ocean."));
+                }
+                finally
+                {
+                    tile?.ReleaseProductMemory();
+                    UnityEngine.Object.DestroyImmediate(graph);
+                }
             }
         }
 

@@ -277,6 +277,13 @@ namespace UniverseCreator.Editor.Diagnostics
         /// </summary>
         private static void TestExposureModel()
         {
+            // UC repair 36: independently known unit-albedo radiance, beam sum and night-floor boundaries.
+            CheckWithin(ExposureModel.DisplayedSceneIlluminanceLux(Color.white, 2, 0), Mathf.PI + 2, 0.00001f,
+                "Exposure: displayed unit diffuse radiance converts to pi lux before adding direct beams.");
+            CheckClose(ExposureModel.DisplayedSceneIlluminanceLux(Color.black, 0, 0.2f), 0.2f,
+                "Exposure: automatic displayed-scene meter preserves the authored moonless floor.");
+            CheckClose(ExposureModel.DisplayedSceneIlluminanceLux(Color.black, 0, 0), LightingConstants.StarlightLux,
+                "Exposure: zero illumination retains finite physical starlight metering.");
             // EV100 anchors: sunny noon ~15, overcast ~12, full moon ~-3.
             CheckWithin(ExposureModel.Ev100FromLux(LightingConstants.NoonClearSkyLux), 15.3f, 0.5f,
                 "Exposure: clear noon sits near EV100 15");

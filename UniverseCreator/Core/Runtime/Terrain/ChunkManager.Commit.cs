@@ -84,10 +84,13 @@ namespace UniverseCreator.TerrainSystem
             TerrainData prepared = null;
             // UC-T02-06: reserve before native allocation and retain both old/new ownership until successful publication.
             ProductMemoryBudget.Lease nativeMemory = null, uploadMemory = null, pristineMemory = null, outputMemory = null;
+            ProductMemoryBudget.Lease heightsMemory = null;
             ProductMemoryBudget.Lease publicationMemory = null; // UC-T02-07: a rejected commit cannot leak or reveal scene metadata.
             try
             {
                 ReapTerrainMemory();
+                // Task 37: admit compact graph basin metadata before allocating the native candidate.
+                bakeDrainage.RetainLakeReports(tile.outputs.lakeDistributionReports);
                 nativeMemory = owner.ProductMemory.Reserve(0, EstimateCommitNativeBytes(chunk, tile.outputs, owner.terrainLayers?.Length ?? 1));
                 uploadMemory = owner.ProductMemory.Reserve(256 * 1024);
                 // UC repair 30: only accepted readback/scatter survive; uploaded maps belong to the retiring tile.
@@ -97,8 +100,9 @@ namespace UniverseCreator.TerrainSystem
                     detailLayers = tile.outputs.detailLayers,
                     zoneHistogram = tile.outputs.zoneHistogram
                 };
-                outputMemory = owner.ProductMemory.Reserve(64L + (long)chunk.resolution * chunk.resolution * sizeof(float) +
-                    ProductMemoryFootprint.Estimate(retainedScatter));
+                // UC repair 37: the archive can retire height readback while scatter still owns its outputs.
+                heightsMemory = owner.ProductMemory.Reserve(64L + (long)chunk.resolution * chunk.resolution * sizeof(float));
+                outputMemory = owner.ProductMemory.Reserve(ProductMemoryFootprint.Estimate(retainedScatter));
                 // Keep the accepted native surface/collider together until every replacement upload has finished.
                 // Clone preserves authored terrain/detail settings and holes absent from the new OutputBag.
                 Vector3 size = new Vector3(owner.GetChunkSize(), owner.maxHeightMeters, owner.GetChunkSize());
@@ -117,8 +121,13 @@ namespace UniverseCreator.TerrainSystem
                 Bounds bounds = ChunkWorldBounds(chunk);
                 IReadOnlyList<TerrainShapeRequest> shapes = ShapeRequests;
                 // Preserve pristine ground before water -> road -> manual sculpt, so later carve removal can restore it.
-                bool needsPristine = WaterCarveRegistry.CountAffecting(owner, bounds) > 0 ||
+                bool hasCarveOrShape = WaterCarveRegistry.CountAffecting(owner, bounds) > 0 ||
                     TerrainShapeApplier.Affects(shapes, bounds, tile.outputs.heightmap, owner.maxHeightMeters, owner.GetMetersPerPixel());
+                bool needsPristine = hasCarveOrShape;
+#if UNITY_EDITOR
+                // UC repair 37: settlement can place water after this chunk is written to disk.
+                needsPristine |= archiveCapture != null && archiveCapture.Run.Equals(tile.RunId);
+#endif
                 if (needsPristine && tile.outputs.heightmap != null)
                     pristineMemory = owner.ProductMemory.Reserve(64 + tile.outputs.heightmap.LongLength * sizeof(float));
                 float[,] pristine = needsPristine ? CloneHeights(tile.outputs.heightmap) : null;
@@ -134,23 +143,43 @@ namespace UniverseCreator.TerrainSystem
                 TerrainCollider oldCollider = chunk.go.GetComponent<TerrainCollider>();
                 bool colliderEnabled = oldCollider != null && oldCollider.enabled;
                 OutputBag previousScatter = chunk.retainedScatter;
+                string publicationOwner = tile.outputs.publicationOwner;
+                bool archivePublication = false;
+#if UNITY_EDITOR
+                var candidateArchive = archiveCapture;
+                var recovery = candidateArchive != null && candidateArchive.Run.Equals(tile.RunId) &&
+                    !candidateArchive.ReplacedGround.ContainsKey(chunk) ? new ArchiveGroundRecovery(chunk) : null;
+                // UC repair 37: keep the previous registry entry until the archive accepts the revision.
+                archivePublication = candidateArchive != null && candidateArchive.Run.Equals(tile.RunId) && publicationOwner != null;
+                if (archivePublication) publicationOwner += ":archive:" + tile.RunId.Revision;
+#endif
+                bool acceptedPublication = false;
                 publicationMemory = GraphPublicationCommit.Prepare(owner, tile.outputs);
                 chunk.publicationInProgress = true; // UC-T09-03: ApplyChunk writes native candidates before their content transaction accepts.
                 try
                 {
                     ApplyChunk(owner, chunk, prepared, pristine, retainedScatter);
                     chunk.pendingScatterCommit?.PrepareCommit(); // UC-T06-12: native uploads/capacity checks finish before immutable channel publication.
-                    if (!GraphPublicationCommit.Commit(owner, tile.outputs, publicationMemory, prepared)) // UC-T03-10: committed ground includes the native holes retained by staging.
+                    if (!GraphPublicationCommit.Commit(owner, tile.outputs, publicationMemory, prepared, publicationOwner)) // UC-T03-10: committed ground includes the native holes retained by staging.
                         throw new System.OperationCanceledException("Channel publication belongs to a superseded terrain commit.");
+                    acceptedPublication = true;
+                    publicationMemory = null;
                     chunk.pendingScatterCommit?.Commit(); chunk.pendingScatterCommit = null; // UC-T06-12: dependent native placement accepts before withdrawing old resources.
                     chunk.scatterParkedStates.Clear(); chunk.scatterOwnership.Clear(); SetChunkLive(chunk, chunk.go.activeSelf); // UC-T06-12: parked accepted resources submit/collide nowhere.
                     chunk.pendingGraphScatter?.Dispose(); chunk.pendingGraphScatter = null;
-                    publicationMemory = null;
+                    // Standard rebuilds can follow an accepted archive in the same Editor session.
+                    if (!archivePublication && chunk.publicationOwner != null && chunk.publicationOwner != publicationOwner)
+                        RiverChannelRegistry.Withdraw(chunk.publicationRun.WorldId, chunk.publicationOwner);
                     chunk.publicationRun = tile.RunId;
-                    chunk.publicationOwner = tile.outputs.publicationOwner;
+                    chunk.publicationOwner = publicationOwner;
+#if UNITY_EDITOR
+                    chunk.archiveCarveOrShape = hasCarveOrShape;
+#endif
                 }
                 catch
                 {
+                    if (archivePublication && acceptedPublication)
+                        RiverChannelRegistry.Withdraw(tile.RunId.WorldId, publicationOwner);
                     chunk.pendingScatterCommit?.Dispose(); chunk.pendingScatterCommit = null; // UC-T06-12: retain accepted draws/colliders on failed publication.
                     // UC-T02-04: a failed dependent-content callback must not strand a half-accepted height/collider pair.
                     chunk.data = previous;
@@ -171,12 +200,22 @@ namespace UniverseCreator.TerrainSystem
                 chunk.committedOutputMemory?.Dispose();
                 chunk.committedOutputMemory = outputMemory;
                 outputMemory = null; // UC repair 30: transfer only after acceptance; rollback keeps the previous lease.
-                chunk.flatHeightsMemory?.Dispose(); chunk.flatHeightsMemory = null;
-                chunk.committedPristineMemory?.Dispose();
+#if UNITY_EDITOR
+                if (recovery != null) candidateArchive.ReplacedGround.Add(chunk, recovery);
+                else
+#endif
+                {
+                    chunk.committedHeightsMemory?.Dispose();
+                    chunk.flatHeightsMemory?.Dispose();
+                    chunk.committedPristineMemory?.Dispose();
+                    if (releasePrevious) DestroyCommitData(previous, chunk.committedNativeMemory);
+                }
+                chunk.committedHeightsMemory = heightsMemory;
+                heightsMemory = null;
+                chunk.flatHeightsMemory = null;
                 chunk.committedPristineMemory = pristineMemory;
                 pristineMemory = null;
                 prepared = null; // Ownership transfers only after final terrain/collider/content publication succeeds.
-                if (releasePrevious) DestroyCommitData(previous, chunk.committedNativeMemory);
                 chunk.committedNativeMemory = nativeMemory;
                 nativeMemory = null;
                 chunk.graphScatterMemory?.Dispose(); chunk.graphScatterMemory = null; // UC-T05-03: only a successful terrain/content replacement retires the old companion pin.
@@ -189,7 +228,7 @@ namespace UniverseCreator.TerrainSystem
                 chunk.pendingScatterCommit?.Dispose(); chunk.pendingScatterCommit = null; // UC-T06-12: abandoned terrain enumerators own no orphan scatter staging.
                 chunk.stagedData = null;
                 if (prepared != null) { DestroyCommitData(prepared, nativeMemory); nativeMemory = null; }
-                nativeMemory?.Dispose(); uploadMemory?.Dispose(); pristineMemory?.Dispose(); outputMemory?.Dispose();
+                nativeMemory?.Dispose(); uploadMemory?.Dispose(); pristineMemory?.Dispose(); outputMemory?.Dispose(); heightsMemory?.Dispose();
                 publicationMemory?.Dispose();
             }
         }

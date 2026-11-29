@@ -78,7 +78,7 @@ namespace UniverseCreator
 
         internal RiverSearchResult Trace(float[] height, int resX, int resZ, int source, float sea,
                                          float penalty, double cellX, double cellZ, double heightScale,
-                                         int maxVisits, Func<bool> cancelled)
+                                         int maxVisits, Func<bool> cancelled, bool[] outlets = null)
         {
             long start = Stopwatch.GetTimestamp();
             if (Interlocked.CompareExchange(ref active, 1, 0) != 0)
@@ -90,7 +90,8 @@ namespace UniverseCreator
                 touchedCount = heapCount = visitedCount = peakFrontier = 0;
                 if (cancelled != null && cancelled()) return Finish(RiverSearchStatus.Cancelled, start);
                 if (!Finite(height[source])) return Finish(RiverSearchStatus.InvalidInput, start);
-                if (height[source] < sea) return Finish(RiverSearchStatus.SourceSubmerged, start);
+                if (outlets == null ? height[source] < sea : outlets[source])
+                    return Finish(RiverSearchStatus.SourceSubmerged, start);
                 Offer(source, 0.0, -1);
                 double diagonal = Math.Sqrt(cellX * cellX + cellZ * cellZ);
                 while (heapCount > 0)
@@ -99,7 +100,7 @@ namespace UniverseCreator
                     if (visitedCount >= maxVisits) return Finish(RiverSearchStatus.VisitLimitExceeded, start);
                     int cell = Pop();
                     visitedCount++;
-                    if (height[cell] < sea)
+                    if (outlets == null ? height[cell] < sea : outlets[cell])
                     {
                         var course = new List<int>();
                         for (int p = cell; p >= 0 && course.Count < visitedCount; p = previous[p])
@@ -115,6 +116,12 @@ namespace UniverseCreator
                             touchedCount, peakFrontier, best[cell], start);
                     }
                     int x = cell % resX, z = cell / resX;
+                    // Task 37: a shorter hillside route still pays for bypassing the lower ground.
+                    float floor = height[cell];
+                    if (outlets != null)
+                        for (int nz = Math.Max(0, z - 1); nz <= Math.Min(resZ - 1, z + 1); nz++)
+                            for (int nx = Math.Max(0, x - 1); nx <= Math.Min(resX - 1, x + 1); nx++)
+                                floor = Math.Min(floor, height[nz * resX + nx]);
                     for (int dz = -1; dz <= 1; dz++)
                     {
                         int nz = z + dz;
@@ -126,9 +133,10 @@ namespace UniverseCreator
                             int next = nz * resX + nx;
                             if (!Finite(height[next])) return Finish(RiverSearchStatus.InvalidInput, start);
                             if (position[next] < 0) continue;
-                            double climb = Math.Max(0.0, (double)height[next] - height[cell]) * heightScale;
+                            if (outlets != null && height[next] > height[cell]) continue;
+                            double relief = Math.Max(0.0, (double)height[next] - floor) * heightScale;
                             double step = dx == 0 ? cellZ : dz == 0 ? cellX : diagonal;
-                            double cost = best[cell] + step + climb * penalty;
+                            double cost = best[cell] + step + relief * penalty;
                             if (position[next] == 0 || cost < best[next]) Offer(next, cost, cell);
                         }
                     }

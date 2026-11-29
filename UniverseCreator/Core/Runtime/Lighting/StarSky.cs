@@ -109,9 +109,17 @@ namespace UniverseCreator.TerrainSystem.Lighting
         }
 
         /// <summary>Fades discrete stars continuously through twilight; the shared sky/cloud pass handles local occlusion.</summary>
-        /// <param name="solarElevationDeg">Sun altitude in degrees; fully visible below astronomical twilight, absent at civil twilight.</param>
+        /// <param name="solarElevationDeg">Sun centre altitude in degrees above the rendered horizon.</param>
+        /// <param name="sunDiameterDeg">Apparent solar diameter in degrees; the same diameter used to draw the disc.</param>
         /// <returns>Visibility from zero to one. Shared exposure naturally reduces stars under moonlight.</returns>
-        internal static float Visibility(float solarElevationDeg) => 1 - Mathf.SmoothStep(0, 1,
-            Mathf.InverseLerp(LightingConstants.AstronomicalTwilightDeg, LightingConstants.CivilTwilightDeg, solarElevationDeg));
+        internal static float Visibility(float solarElevationDeg, float sunDiameterDeg)
+        {
+            // Task 37: a circular segment contains 10% of the solar disc at a centre altitude of -0.687 radii.
+            float lastStarElevation = -0.687f * 0.5f * sunDiameterDeg;
+            float night = 1f - Mathf.SmoothStep(0, 1,
+                Mathf.InverseLerp(LightingConstants.AstronomicalTwilightDeg, lastStarElevation, solarElevationDeg));
+            float twilight = night * night;
+            return twilight * twilight;
+        }
     }
 }

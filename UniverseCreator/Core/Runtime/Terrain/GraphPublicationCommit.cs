@@ -25,9 +25,16 @@ namespace UniverseCreator.TerrainSystem
         /// <exception cref="System.InvalidOperationException">Private or shared storage cannot fit; all provisional pins retire.</exception>
         internal static ProductMemoryBudget.Lease PrepareGround(UniverseCreatorObject world, ChannelGraphPublication[] channels,
             long samples, float[,] relief, Matrix biomes)
+            => PrepareGround(world, channels, samples * (sizeof(float) + sizeof(bool)) +
+                (relief?.LongLength ?? 0) * sizeof(float) + ProductMemoryFootprint.Estimate(biomes));
+
+        private const long GroundMetadataBytes = 4096;
+
+        // Task 37: retain the same shared channel pins when an archive shrinks or updates its query grids.
+        internal static ProductMemoryBudget.Lease PrepareGround(UniverseCreatorObject world, ChannelGraphPublication[] channels,
+            long gridBytes)
         {
-            var memory = world.ProductMemory.Reserve(4096L + (channels?.LongLength ?? 0) * System.IntPtr.Size +
-                samples * (sizeof(float) + sizeof(bool)) + (relief?.LongLength ?? 0) * sizeof(float) + ProductMemoryFootprint.Estimate(biomes));
+            var memory = world.ProductMemory.Reserve(GroundMetadataBytes + (channels?.LongLength ?? 0) * System.IntPtr.Size + gridBytes);
             try
             {
                 if (channels != null) foreach (ChannelGraphPublication channel in channels)
@@ -41,7 +48,8 @@ namespace UniverseCreator.TerrainSystem
             catch { memory.Dispose(); throw; }
         }
 
-        internal static bool Commit(UniverseCreatorObject world, OutputBag outputs, ProductMemoryBudget.Lease memory, UnityEngine.TerrainData native = null)
+        internal static bool Commit(UniverseCreatorObject world, OutputBag outputs, ProductMemoryBudget.Lease memory,
+            UnityEngine.TerrainData native = null, string ownerKey = null)
         {
             if (world == null || outputs == null || outputs.channelPublications == null || !outputs.RunId.IsAssigned)
             { memory?.Dispose(); return true; }
@@ -51,10 +59,11 @@ namespace UniverseCreator.TerrainSystem
             bool[,] surface = outputs.heightmap == null ? null : native != null ? native.GetHoles(0, 0, native.holesResolution, native.holesResolution) :
                 outputs.holes == null ? null : (bool[,])outputs.holes.Clone();
             // UC-T03-09: this runs after water/path/sculpt/guard and successful uploads, never inside a generator.
-            var snapshot = new RiverChannelSnapshot(outputs.RunId, outputs.publicationOwner, outputs.publicationBounds,
+            ownerKey ??= outputs.publicationOwner;
+            var snapshot = new RiverChannelSnapshot(outputs.RunId, ownerKey, outputs.publicationBounds,
                 outputs.channelPublications, outputs.heightmap, outputs.publicationOriginY, outputs.publicationHeight, surface, outputs.trenchRelief,
                 outputs.biomeClassification); // UC-T07-03: accepted categorical fields share the exact ground publication lifetime.
-            return RiverChannelRegistry.ReplaceOwned(world.GenerationScheduler, outputs.RunId, outputs.publicationOwner,
+            return RiverChannelRegistry.ReplaceOwned(world.GenerationScheduler, outputs.RunId, ownerKey,
                 outputs.publicationBounds, outputs.channelPublications, memory, snapshot, world); // UC-T03-11: scene unload also retires never-active world publications.
         }
 

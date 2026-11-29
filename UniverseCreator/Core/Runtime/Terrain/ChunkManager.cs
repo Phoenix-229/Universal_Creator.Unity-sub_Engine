@@ -74,7 +74,7 @@ namespace UniverseCreator.TerrainSystem
             public TerrainData stagedData;
             public bool ownsCommittedData;
             // UC-T02-06: accepted terrain/outputs remain pinned while a replacement is prepared.
-            public ProductMemoryBudget.Lease committedOutputMemory, committedPristineMemory, committedNativeMemory;
+            public ProductMemoryBudget.Lease committedOutputMemory, committedHeightsMemory, committedPristineMemory, committedNativeMemory;
             public ProductMemoryBudget.Lease flatHeightsMemory;
             public GenerationRunId publicationRun; // UC-T02-07: metadata belongs to the last accepted surface, not a pending worker.
             public string publicationOwner;
@@ -162,6 +162,11 @@ namespace UniverseCreator.TerrainSystem
             // "where was the ground", that one is "what is on screen now", and the whole
             // job here is telling those two apart.
             public float[,] graphHeights;
+#if UNITY_EDITOR
+            // UC repair 37: archived pristine heights are kept even for dry ground.
+            // Native rounding and seam edits alone do not mean a cut needs filling.
+            public bool archiveCarveOrShape;
+#endif
 
             // True once ApplyChunk has written this cell in THIS session, which is the
             // only condition under which the live surface can be trusted to be undug
@@ -184,6 +189,9 @@ namespace UniverseCreator.TerrainSystem
 
             public MeshFilter wireframeFilter;
             public MeshRenderer wireframeRenderer;
+#if UNITY_EDITOR
+            public Vector3[] wireframeVertices;
+#endif
 
             // Object-class scatter this cell spawned into the scene. Trees and
             // details are not listed: the TerrainData owns those and overwriting it
@@ -281,6 +289,9 @@ namespace UniverseCreator.TerrainSystem
         // Shared across every chunk: one material for all previews, built lazily because
         // which unlit shader exists depends on the render pipeline in use.
         private Material wireframeMaterial;
+#if UNITY_EDITOR
+        private readonly List<Chunk> sceneWireframes = new List<Chunk>();
+#endif
 
         // Speed-adaptive streaming: scale vegetation density and boost LOD ring when moving fast.
         private float currentVegetationDensityMultiplier = 1f;
@@ -430,6 +441,8 @@ namespace UniverseCreator.TerrainSystem
         // rebuilt or rebound (a graph edit funnels through RebuildAll), never mid-bake.
         private WorldDrainageCache bakeDrainage = new WorldDrainageCache();
 
+        internal LakeDistributionReport GraphLakeReport(string nodeId) => bakeDrainage.LakeReport(nodeId);
+
         // Per-bake node priming (Step 42): PrepareMainThread copies each node's authored
         // data (curve samples, imported texture pixels) to plain arrays for the worker,
         // which is CONSTANT across a bake. Primed once per bake instead of once per
@@ -529,7 +542,7 @@ namespace UniverseCreator.TerrainSystem
                 // IsGenerating: a re-scatter shows no "Generating chunks" progress item
                 // and arms no settle (it changes no heights), and IsGenerating drives
                 // both of those.
-                return IsGenerating || rescatterQueue.Count > 0 || appearanceWorkPending || readinessRefreshPending; // UC-T09-03: stationary companion completion wakes the existing pump once.
+                return IsGenerating || rescatterQueue.Count > 0 || appearanceWorkPending || readinessRefreshPending || HasTerrainResidencyWork;
             }
         }
 
@@ -865,6 +878,9 @@ namespace UniverseCreator.TerrainSystem
         private void OnDisable()
         {
             CancelAll();
+#if UNITY_EDITOR
+            ReleaseAcceptedArchiveMemory(); // UC repair 37: release the active ledger while retaining the saved scene reference.
+#endif
             RestoreDormantBeforeDisable(); // UC-T09-04: preserve authored native content across disable/domain reload.
             ReleaseAllFarTerrain();
 
@@ -889,19 +905,31 @@ namespace UniverseCreator.TerrainSystem
         public void RebuildAll() { RebuildAll(default); }
 
         // UC-T02-01: the world entry point has already assigned the revision before arming its after-settle hooks.
-        internal async void RebuildAll(GenerationRunId requestedRun)
+        internal async void RebuildAll(GenerationRunId requestedRun
+#if UNITY_EDITOR
+            , string candidateArchiveRoot = null, bool boundArchiveNative = false
+#endif
+            )
         {
             UniverseCreatorObject o = Owner;
             if (o == null || o.graph == null) return;
             // UC-T01-09: direct callers must pass the same gate before EnsurePool/EnsureFlatDataAsync can write terrain.
             if (!o.ValidateGenerationGraph()) return;
+#if UNITY_EDITOR
+            // UC repair 37: all Editor rebuild callers share the durable world archive.
+            if (!Application.isPlaying && o.UsesFullDetailArchive)
+            {
+                candidateArchiveRoot ??= System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Application.dataPath), "UCTerrainArchives");
+                boundArchiveNative = true;
+            }
+#endif
             o.RefreshProductMemoryLimit(); // UC fix: a budget edited after the first job must apply to this rebuild.
             {
                 int recommendedMiB = o.RecommendedProductMemoryMiB();
                 long limitMiB = o.ProductMemory.LimitBytes / (1024 * 1024);
                 if (limitMiB < recommendedMiB)
                     Debug.LogWarning("[Universe Creator] Generated Payload Budget is " + limitMiB + " MiB but this world (" + o.chunkCountPerSide + "x" + o.chunkCountPerSide +
-                        " cells at " + o.GetChunkResolution() + " samples) has a planning estimate of " + recommendedMiB + " MiB for accepted terrain plus working headroom. " +
+                        " cells at " + o.GetChunkResolution() + " samples) has a planning estimate of " + recommendedMiB + " MiB for native terrain plus working headroom. " +
                         "Raise it or enable Auto-fit Budget on the Universe Creator World, otherwise chunk generation can fail with UC-T02-06.", o);
             }
             CancelAll();
@@ -954,6 +982,24 @@ namespace UniverseCreator.TerrainSystem
                 // UC climate restore: reject/prepare strict prerequisites before layout or native data can be replaced.
                 bakeClimatePreparation = PrepareBakeClimateAsync(o, run);
                 if (!await bakeClimatePreparation || !o.GenerationScheduler.IsCurrent(run)) return;
+#if UNITY_EDITOR
+                if (candidateArchiveRoot != null)
+                {
+                    try
+                    {
+                        // UC repair 37: a restarted rebuild shares the writer and scratch limit with the retiring one.
+                        await ArchiveCaptureRetirement;
+                        if (o == null || !bakeScheduler.IsCurrent(run)) return;
+                        BeginArchiveCapture(candidateArchiveRoot, o.chunkCountPerSide, run, boundArchiveNative,
+                            FocusCell(o), o.GetStreamRadius());
+                    }
+                    catch (System.Exception error)
+                    {
+                        FailBakeInputCapture(o, "Terrain archive initialization failed: " + error.Message, error);
+                        return;
+                    }
+                }
+#endif
                 UCVegetationSystemManager rebuildVeg = EnsureVegetationManager();
                 if (rebuildVeg != null) rebuildVeg.ClearRegistry(); // UC climate restore: prerequisite rejection retains accepted scatter too.
                 EnsurePool(o);
@@ -1220,7 +1266,8 @@ namespace UniverseCreator.TerrainSystem
         ///
         /// A surviving heightfield retains its native identity, hand sculpting and river
         /// beds. Missing graph-bound surfaces pass graph validation before being queued;
-        /// validation failure leaves them hidden and runtime streaming unarmed. Successful
+        /// validation failure leaves them hidden and runtime streaming unarmed. In the Editor,
+        /// missing cells of a saved archive restore through the residency pump. Successful
         /// restoration arms streaming without rebaking accepted ground. Main thread only.
         /// </remarks>
         public int RestoreSurfaces()
@@ -1229,6 +1276,13 @@ namespace UniverseCreator.TerrainSystem
             if (o == null) return 0;
 
             EnsurePool(o);
+
+#if UNITY_EDITOR
+            LoadSceneTerrainArchive(o);
+            bool hasArchive = HasAcceptedTerrainArchive;
+#else
+            const bool hasArchive = false;
+#endif
 
             // Dispatch dereferences o.graph.nodes with no null check, so a world with no
             // graph must never reach QueueGenerate from here. That is not a workaround:
@@ -1264,13 +1318,15 @@ namespace UniverseCreator.TerrainSystem
                 if (c.wireframeFilter == null) DisableOrphanedWireframe(c);
 
                 if (c.terrain == null) continue;
+                if (c.data == null) c.data = c.terrain.terrainData;
+                // UC repair 37: the accepted revision owns missing ground. Archive errors
+                // remain visible without replacing the saved terrain with a graph run.
+                if (hasArchive && c.data == null) continue;
 
                 // The one call that turns the surface back on. Cheap and idempotent -
                 // it only writes invariants, never a value the user tunes.
                 TerrainBuilder.EnsureRenderable(c.terrain, o);
                 RevealAcceptedChunk(o, c); // UC-T09-03: stationary graphless setup becomes visible when its native surface exists.
-
-                if (c.data == null) c.data = c.terrain.terrainData;
 
                 if (c.data == null)
                 {
@@ -1292,7 +1348,7 @@ namespace UniverseCreator.TerrainSystem
                 if (c.appliedHeights == null && c.resolution > 0)
                     c.appliedHeights = c.data.GetHeights(0, 0, c.resolution, c.resolution);
 
-                if (canBake && IsEmptySurface(c.appliedHeights))
+                if (canBake && !hasArchive && IsEmptySurface(c.appliedHeights))
                 {
                     // No heights anywhere in the cell. Either it was never baked or its
                     // TerrainData did not survive, and in both cases a flat placeholder
@@ -1305,6 +1361,9 @@ namespace UniverseCreator.TerrainSystem
                 // flagged as an outstanding job and the idle gate never closes.
                 c.applied = true;
                 c.workerDone = false;
+#if UNITY_EDITOR
+                if (hasArchive && sceneTerrainArchive != null) c.restoredAcceptedData = c.data;
+#endif
 
                 ApplyDensity(o, c);
             }
@@ -1567,18 +1626,7 @@ namespace UniverseCreator.TerrainSystem
             // against a flat placeholder is what carved the trenches before.
             // ----------------------------------------------------------------
 
-            foreach (var kvp in byCell)
-            {
-                Chunk c = kvp.Value;
-                if (!HasSurface(c) || c.appliedHeights == null) continue;
-                if (!WeldChunkEdges(c)) continue;
-
-                // The welded field is what the cell now shows, so it is also what a
-                // later neighbour must weld against and what a manual-edit diff must
-                // measure from.
-                UploadAcceptedHeights(c); // UC-T02-04: bound native rectangles during seam reconciliation too.
-                SeamWelder.Capture(c.appliedHeights, c.edges);
-            }
+            foreach (var kvp in byCell) WeldAcceptedChunk(kvp.Value);
 
             // ----------------------------------------------------------------
             // PASS 2 — Unity SetNeighbors + SyncHeightmap + Flush
@@ -1607,6 +1655,18 @@ namespace UniverseCreator.TerrainSystem
                 chunk.terrain.Flush();
                 RefreshAcceptedGround(chunk); // UC-T03-10: final seam changes must update versioned ground and optional normals.
             }
+        }
+
+        private void WeldAcceptedChunk(Chunk chunk, bool includeHidden = false)
+        {
+            if ((includeHidden ? !HasAttachedTerrain(chunk) : !HasSurface(chunk)) ||
+                chunk.appliedHeights == null || !WeldChunkEdges(chunk)) return;
+            // The welded field is also the neighbour witness and the manual-edit baseline.
+            UploadAcceptedHeights(chunk); // UC-T02-04: bound native rectangles during seam reconciliation too.
+            SeamWelder.Capture(chunk.appliedHeights, chunk.edges);
+#if UNITY_EDITOR
+            MarkArchiveSurfaceChanged(chunk); // The post-carve weld can also change a neighbouring saved cell.
+#endif
         }
 
         /// <summary>
@@ -1700,25 +1760,24 @@ namespace UniverseCreator.TerrainSystem
         }
 
         /// <summary>
-        /// Returns the neighbour at an offset from this cell, but only when it holds a
-        /// real bake at the same resolution. Anything else - absent, inactive, still
-        /// generating, a flat placeholder, a different resolution - returns null and is
-        /// simply not welded against.
-        ///
-        /// That last part is the correction. The old weld deliberately included cells
-        /// that had no bake yet, on the reasoning that a half-weld beats an open seam.
-        /// It does not: a cell with no bake reads as the flat baseline, and averaging a
-        /// real edge against flat drags it halfway to the floor. Every boundary got a
-        /// groove, and because the result was copied into appliedHeights it became the
-        /// baseline that the next bake was measured against.
+        /// Finds a matching edge witness from a native bake or a durably saved cell.
+        /// The witness remains available after its heightmap and collision retire.
         /// </summary>
-        private Chunk WeldSource(Coord cell, int dx, int dz, int res)
+        private EdgeSet WeldSource(Coord cell, int dx, int dz, int res)
         {
-            Chunk n;
-            if (!byCell.TryGetValue(new Coord(cell.x + dx, cell.z + dz), out n)) return null;
-            if (!HasSurface(n)) return null;
-            if (n.edges == null || !n.edges.Matches(res)) return null;
-            return n;
+            var neighbourCell = new Coord(cell.x + dx, cell.z + dz);
+            if (!byCell.TryGetValue(neighbourCell, out Chunk neighbour)) return null;
+#if UNITY_EDITOR
+            if (!UsesCurrentArchiveSeam(neighbour)) return null;
+#endif
+            EdgeSet edges = HasSurface(neighbour) ? neighbour.edges :
+                neighbour.dormantTerrain != null ? neighbour.dormantTerrain.RebuildEdges : null;
+#if UNITY_EDITOR
+            if (archiveCapture != null && archiveCapture.Run.Equals(neighbour.publicationRun) &&
+                archiveCapture.Cells.TryGetValue(neighbourCell, out var saved))
+                edges = HasAttachedTerrain(neighbour) ? neighbour.edges : saved.State.RebuildEdges;
+#endif
+            return edges != null && edges.Matches(res) ? edges : null;
         }
 
         /// <summary>
@@ -1732,7 +1791,7 @@ namespace UniverseCreator.TerrainSystem
         /// each other, which is what makes the result independent of which cell finished
         /// baking first.
         ///
-        /// Returns true when the field was touched.
+        /// Returns true when a correction is needed.
         /// </summary>
         private bool WeldChunkEdges(Chunk c, bool staged = false)
         {
@@ -1747,81 +1806,144 @@ namespace UniverseCreator.TerrainSystem
             int res = h.GetLength(0);
             if (h.GetLength(1) != res) return false;
 
-            int feather = SeamWelder.DefaultFeather;
-            Coord cell = c.cell;
-            bool touched = false;
-
-            // A cell copies the seams its neighbours own, and keeps the ones it owns.
-            // West and south are owned by the lower coordinate, so those are the two
-            // directions this cell defers on; east and north it is the authority for.
-            Chunk w = WeldSource(cell, -1, 0, res);
-            if (w != null && SeamWelder.OwnsEastSeam(w.cell.x, cell.x))
-            {
-                SeamWelder.ApplyWest(h, w.edges.east, feather);
-                touched = true;
-            }
-
-            Chunk s = WeldSource(cell, 0, -1, res);
-            if (s != null && SeamWelder.OwnsNorthSeam(s.cell.z, cell.z))
-            {
-                SeamWelder.ApplySouth(h, s.edges.north, feather);
-                touched = true;
-            }
-
-            // An edge pass writes its whole row including both end samples, so the
-            // corners are resolved last or the edge would simply overwrite them.
-            // Priority order is fixed, so every one of the four cells meeting at a
-            // corner picks the same source even when some of them are missing.
-            if (ResolveCorner(cell, -1, -1, res, ref h, 0, 0)) touched = true;
-            if (ResolveCorner(cell, +1, -1, res, ref h, res - 1, 0)) touched = true;
-            if (ResolveCorner(cell, -1, +1, res, ref h, 0, res - 1)) touched = true;
-
-            // The north-east corner is owned by this cell unless a lower-coordinate
-            // cell shares it, which for the NE block is never the case - this cell IS
-            // the lowest of that block. Nothing to copy.
-
-            if (touched && !staged) c.appliedHeights = h;
-            return touched;
+            return ResolveSeamInputs(c.cell, res).Apply(h);
         }
 
+        // UC repair 37: resolve ownership on the main thread. Applying these inputs
+        // needs only height values, so it can also operate on detached archive grids.
+        private SeamInputs ResolveSeamInputs(Coord cell, int res)
+        {
+            EdgeSet west = WeldSource(cell, -1, 0, res);
+            EdgeSet south = WeldSource(cell, 0, -1, res);
+            return new SeamInputs(west?.east, south?.north,
+                ResolveCorner(cell, -1, -1, res), ResolveCorner(cell, +1, -1, res), ResolveCorner(cell, -1, +1, res));
+        }
+
+#if UNITY_EDITOR
+        // UC repair 37: settle saved terrain without restoring a native TerrainData.
+        // Live neighbours reuse their edge arrays, so the worker owns a reserved copy.
+        internal async Task<bool> WeldArchivedCellAsync(Coord cell, UCTerrainDormantState state,
+            UCTerrainRebuildArchive archive, ProductMemoryBudget budget)
+        {
+            EdgeSet edges = state.RebuildEdges;
+            if (edges == null || !edges.Matches(edges.resolution))
+                throw new System.InvalidOperationException("The saved terrain cell has no valid seam samples.");
+            SeamInputs inputs = ResolveSeamInputs(cell, edges.resolution);
+            if (!inputs.NeedsCorrection(edges)) return false;
+            using var seamMemory = budget.Reserve(256L + 2L * edges.resolution * sizeof(float));
+            inputs = inputs.CopyEdges();
+            var world = Owner;
+            var capture = archiveCapture;
+            bool changed = await archive.RewriteCellAsync(cell.x, cell.z, state, budget,
+                grids => inputs.Apply(grids.Applied, grids.Heights));
+            if (!changed || !byCell.TryGetValue(cell, out var chunk) || HasAttachedTerrain(chunk) || chunk.publicationOwner == null)
+                return changed;
+
+            // Archive lake settlement reads the file already. Keep the retired cell's
+            // immediate height and river-bank queries on the same corrected seam.
+            var sample = await archive.ReadHeightCellAsync(cell.x, cell.z, state, budget, pristine: false);
+            using (sample.Memory)
+            {
+                if (this == null || world == null || capture == null || capture != archiveCapture ||
+                    !world.GenerationScheduler.IsCurrent(capture.Run))
+                    throw new System.OperationCanceledException("The archived seam revision was superseded.");
+                if (!RiverChannelRegistry.UpdateArchiveGround(world, capture.Run, chunk.publicationOwner, sample.Heights))
+                    throw new System.InvalidOperationException("The welded terrain no longer owns its archived ground queries.");
+            }
+            return true;
+        }
+#endif
+
         /// <summary>
-        /// Writes the authoritative value into one corner sample of this cell.
+        /// Resolves the authoritative value for one corner of this cell.
         ///
         /// The corner shared by a 2x2 block belongs to the block's lowest cell. This
-        /// looks up that owner and, when it is not resident, falls back through the two
-        /// cardinal neighbours in a fixed order so all four cells still agree.
+        /// uses that owner's north-east height before consulting fallback neighbours.
         /// </summary>
-        private bool ResolveCorner(Coord cell, int dx, int dz, int res,
-                                   ref float[,] h, int cornerX, int cornerZ)
+        private float? ResolveCorner(Coord cell, int dx, int dz, int res)
         {
             // Lowest cell of the block this corner belongs to.
-            int blockX = dx < 0 ? cell.x - 1 : cell.x;
-            int blockZ = dz < 0 ? cell.z - 1 : cell.z;
-            if (SeamWelder.OwnsCorner(cell.x, cell.z, blockX, blockZ)) return false;
+            int ownerX = dx < 0 ? -1 : 0;
+            int ownerZ = dz < 0 ? -1 : 0;
+            if (SeamWelder.OwnsCorner(cell.x, cell.z, cell.x + ownerX, cell.z + ownerZ)) return null;
 
-            // The diagonal owner first, then the two cardinals, in a fixed order.
-            Chunk diag = WeldSource(cell, dx, dz, res);
-            if (diag != null)
+            // UC repair 37: west owns the north-west corner and south owns the
+            // south-east corner. A diagonal witness may still carry an older bake.
+            EdgeSet owner = WeldSource(cell, ownerX, ownerZ, res);
+            if (owner != null) return CornerOf(owner, +1, +1, res);
+
+            if (ownerX == 0 || ownerZ == 0)
             {
-                SeamWelder.ApplyCorner(h, cornerX, cornerZ, CornerOf(diag.edges, -dx, -dz, res));
-                return true;
+                EdgeSet diag = WeldSource(cell, dx, dz, res);
+                return diag == null ? (float?)null : CornerOf(diag, -dx, -dz, res);
             }
 
-            Chunk horiz = WeldSource(cell, dx, 0, res);
-            if (horiz != null && SeamWelder.OwnsEastSeam(Mathf.Min(horiz.cell.x, cell.x), Mathf.Max(horiz.cell.x, cell.x))
-                && horiz.cell.x < cell.x)
+            EdgeSet horiz = WeldSource(cell, dx, 0, res);
+            if (horiz != null) return CornerOf(horiz, -dx, dz, res);
+
+            EdgeSet vert = WeldSource(cell, 0, dz, res);
+            if (vert != null) return CornerOf(vert, dx, -dz, res);
+
+            return null;
+        }
+
+        private readonly struct SeamInputs
+        {
+            private readonly float[] west, south;
+            private readonly float? southWest, southEast, northWest;
+
+            internal SeamInputs(float[] west, float[] south, float? southWest, float? southEast, float? northWest)
             {
-                SeamWelder.ApplyCorner(h, cornerX, cornerZ, CornerOf(horiz.edges, -dx, dz, res));
-                return true;
+                this.west = west; this.south = south;
+                this.southWest = southWest; this.southEast = southEast; this.northWest = northWest;
             }
 
-            Chunk vert = WeldSource(cell, 0, dz, res);
-            if (vert != null && vert.cell.z < cell.z)
+#if UNITY_EDITOR
+            internal SeamInputs CopyEdges() => new SeamInputs((float[])west?.Clone(), (float[])south?.Clone(),
+                southWest, southEast, northWest);
+
+            internal bool NeedsCorrection(EdgeSet edges)
             {
-                SeamWelder.ApplyCorner(h, cornerX, cornerZ, CornerOf(vert.edges, dx, -dz, res));
-                return true;
+                int last = edges.resolution - 1;
+                return Differs(west, edges.west) || Differs(south, edges.south) ||
+                    CornerDiffers(southWest, edges.south[0]) || CornerDiffers(southEast, edges.south[last]) ||
+                    CornerDiffers(northWest, edges.west[last]);
             }
 
+            private static bool Differs(float[] source, float[] current)
+            {
+                if (source == null) return false;
+                for (int i = 0; i < source.Length; i++)
+                    if (source[i] != current[i]) return true;
+                return false;
+            }
+#endif
+
+            private static bool CornerDiffers(float? source, float current) => source.HasValue && source.Value != current;
+
+            internal bool Apply(float[,] heights, float[] nativeHeights = null)
+            {
+                int last = heights.GetLength(0) - 1;
+                // UC repair 37: matching seams need no native height upload or archive rewrite.
+                if (!EdgeDiffers(heights, west, true) && !EdgeDiffers(heights, south, false) &&
+                    !CornerDiffers(southWest, heights[0, 0]) && !CornerDiffers(southEast, heights[0, last]) &&
+                    !CornerDiffers(northWest, heights[last, 0])) return false;
+
+                SeamWelder.ApplyWest(heights, west, SeamWelder.DefaultFeather, nativeHeights);
+                SeamWelder.ApplySouth(heights, south, SeamWelder.DefaultFeather, nativeHeights);
+                // Edge blending includes the endpoints. The corner owner has the final say.
+                if (southWest.HasValue) SeamWelder.ApplyCorner(heights, 0, 0, southWest.Value, nativeHeights);
+                if (southEast.HasValue) SeamWelder.ApplyCorner(heights, last, 0, southEast.Value, nativeHeights);
+                if (northWest.HasValue) SeamWelder.ApplyCorner(heights, 0, last, northWest.Value, nativeHeights);
+                return true;
+            }
+        }
+
+        private static bool EdgeDiffers(float[,] heights, float[] edge, bool west)
+        {
+            if (edge == null || !UCTerrainDormantState.IsHeightGrid(heights, edge.Length)) return false;
+            for (int i = 0; i < edge.Length; i++)
+                if (edge[i] != (west ? heights[i, 0] : heights[0, i])) return true;
             return false;
         }
 
@@ -1854,18 +1976,24 @@ namespace UniverseCreator.TerrainSystem
             Coord cell = c.cell;
 
             // This cell owns the seam with the cell to its east and the one to its north.
-            Chunk east = WeldSource(cell, +1, 0, res);
-            if (east != null && east.appliedHeights != null
-                && SeamWelder.OwnsEastSeam(cell.x, east.cell.x))
+            if (byCell.TryGetValue(new Coord(cell.x + 1, cell.z), out Chunk east) &&
+#if UNITY_EDITOR
+                UsesCurrentArchiveSeam(east) &&
+#endif
+                HasSurface(east) && east.edges != null && east.edges.Matches(res) && east.appliedHeights != null
+                && EdgeDiffers(east.appliedHeights, c.edges.east, true))
             {
                 SeamWelder.ApplyWest(east.appliedHeights, c.edges.east, feather);
                 UploadAcceptedHeights(east); // UC-T02-04: use the initial commit's native payload bound.
                 SeamWelder.Capture(east.appliedHeights, east.edges);
             }
 
-            Chunk north = WeldSource(cell, 0, +1, res);
-            if (north != null && north.appliedHeights != null
-                && SeamWelder.OwnsNorthSeam(cell.z, north.cell.z))
+            if (byCell.TryGetValue(new Coord(cell.x, cell.z + 1), out Chunk north) &&
+#if UNITY_EDITOR
+                UsesCurrentArchiveSeam(north) &&
+#endif
+                HasSurface(north) && north.edges != null && north.edges.Matches(res) && north.appliedHeights != null
+                && EdgeDiffers(north.appliedHeights, c.edges.north, false))
             {
                 SeamWelder.ApplySouth(north.appliedHeights, c.edges.north, feather);
                 UploadAcceptedHeights(north); // UC-T02-04: use the initial commit's native payload bound.
@@ -2282,7 +2410,7 @@ namespace UniverseCreator.TerrainSystem
                 // hidden indefinitely, which is strictly worse. The in-flight guard
                 // matters because QueueGenerate supersedes a running worker - without
                 // it, every sweep of this loop would kill and restart the same bake.
-                if (o.graph != null && !HasAcceptedTerrain(o, c) && !c.inFlight) QueueGenerate(o, c);
+                if (!ready && !c.inFlight) RequestMissingTerrain(o, c);
 
                 LODLevel next = IsLandingDemand(c) ? LODLevel.High : DualLODSystem.Classify(ring, highSide, o.residentWindowPerSide);
 
@@ -2625,22 +2753,8 @@ namespace UniverseCreator.TerrainSystem
                 if (!bakeClimatePreparation.IsCompleted || !bakeClimatePreparation.GetAwaiter().GetResult()) return;
             }
             RefreshQueuedChunkDemand(o); // UC-T02-08: shared-pool waiters track the current camera and collision demand too.
+            if (pending.Count == 0) return;
             int limit = Mathf.Max(1, o.maxConcurrentChunks);
-
-            if (o.frustumFirstBuildOrder)
-            {
-                // Opt-in (§ 9.9 G-58): order by what the camera can actually SEE. The band is a
-                // pure function of the CURRENT frustum and heading, so a 180 deg turn reclassifies
-                // every pending cell and this re-sort re-prioritises the queue instead of
-                // finishing the stale one first. ChunkBuildPriority owns the ordering rule; this
-                // only supplies the three inputs it asks for.
-                SortPendingByVisibility(o);
-            }
-            else
-            {
-                // Nearest-first: closer cells (lower ring distance) generate before far ones.
-                SortPendingNearestFirst(o);
-            }
 
             // UC fix: a finished worker used to keep its slot until its (frame-budgeted) native commit
             // finished, so with Max Concurrent Chunks = 1 the CPU sat idle during every commit. Up to two
@@ -2653,6 +2767,12 @@ namespace UniverseCreator.TerrainSystem
                 if (done.inFlight && done.workerDone && !done.applied) awaitingCommit++;
             }
             int commitOverlap = Mathf.Min(awaitingCommit, 2);
+
+            // Task 37: classify the current view when a slot can dispatch a cell. Shared-pool waiters
+            // still get updated above while the local workers are busy.
+            if (activeWorkers - commitOverlap >= limit) return;
+            if (o.frustumFirstBuildOrder) SortPendingByVisibility(o);
+            else SortPendingNearestFirst(o);
 
             while (pending.Count > 0 && activeWorkers - commitOverlap < limit)
             {
@@ -3161,6 +3281,9 @@ namespace UniverseCreator.TerrainSystem
             bool freed = false;
             bool wrote = false;
             bool firedAfterSettle = false;
+#if UNITY_EDITOR
+            if (!FinishArchiveCapture(o)) return false;
+#endif
 
             // UC-T02-04: the same elapsed-time budget applies to Editor and runtime pumps.
             if (rescatterQueue.Count > 0 && !o.GenerationScheduler.IsCurrent(rescatterRun)) ClearPendingScatter(); // UC-T06-12: stale requests retire unpublished memory too.
@@ -3247,11 +3370,20 @@ namespace UniverseCreator.TerrainSystem
                 DisposeCommit(c);
                 if (c.tile != null) c.tile.ReleaseProductMemory(); // UC-T02-06: StageChunk transferred accepted output pins before retirement.
                 c.tile = null;
+                HideWireframe(c); // Task 37: a warm rebuild can complete without a visibility transition.
                 wrote = true;
+#if UNITY_EDITOR
+                // Keep the native surface pinned while the writer owns its detached capture.
+                // Existing scheduler overlap can generate ahead without admitting another capture.
+                if (TryStartArchiveCapture(o, c)) break;
+#endif
             }
 
             // UC climate restore: cold restoration may finish its prerequisite before any chunk owns a worker slot.
             if (freed || (pending.Count > 0 && bakeClimatePreparation != null && bakeClimatePreparation.IsCompleted)) PumpQueue(o);
+#if UNITY_EDITOR
+            if (archiveCaptureWrite != null) return wrote;
+#endif
 
             // UC-T02-04: local stitching belongs to the measured final publication; full-grid settle remains below.
 
@@ -3282,6 +3414,9 @@ namespace UniverseCreator.TerrainSystem
                 foreach (var chunk in pool)
                     if (chunk.resident && chunk.generationFailure != null)
                     {
+#if UNITY_EDITOR
+                        RetireArchiveCapture();
+#endif
                         pendingAfterSettle.Clear(); settlePhase = 0; settleStitchPending = false;
                         settleWaterOrder = null; settleWaterIndex = 0; IsRebuildingAll = false;
                         return wrote;
@@ -3290,6 +3425,9 @@ namespace UniverseCreator.TerrainSystem
             // UC-T02-01: an obsolete bake may retire workers, but may not stitch, carve or fire completion hooks.
             if (bakeRun.IsAssigned && !o.GenerationScheduler.IsCurrent(bakeRun))
             {
+#if UNITY_EDITOR
+                RetireArchiveCapture();
+#endif
                 pending.Clear();
                 pendingAfterSettle.Clear();
                 settlePhase = 0;
@@ -3342,7 +3480,16 @@ namespace UniverseCreator.TerrainSystem
                         // final heights is the weld that sticks (the Rebuild Cells button
                         // by hand). Unconditional: reaching this phase already means a
                         // settle is owed.
-                        StitchGrid();
+#if UNITY_EDITOR
+                        if (archiveCapture != null)
+                        {
+                            if (!PumpArchiveSeams(o)) return wrote;
+                        }
+                        else
+#endif
+                        {
+                            StitchGrid();
+                        }
                         settleStitchPending = false;
                         settlePhase = SettlePhaseSliceMap;
                         advancedSettle = true;
@@ -3366,7 +3513,14 @@ namespace UniverseCreator.TerrainSystem
 
                     case SettlePhaseAfter:
                         IsRebuildingAll = false;
+                        GenerationRunId settlingRun = bakeRun;
+                        // UC repair 37: callbacks may start a new bake before this pump returns.
+                        bool StillSettling() => this != null && o != null && bakeRun.Equals(settlingRun) &&
+                            (!settlingRun.IsAssigned || o.GenerationScheduler.IsCurrent(settlingRun));
 
+#if UNITY_EDITOR
+                        if (!PumpArchiveWaterStep(o)) return wrote || advancedSettle;
+#endif
                         // The world has settled - every cell holds its final heights. Fire
                         // the finish the regenerate path armed for this moment (the
                         // hydrology spawn, which must read the real surface), but ONE step
@@ -3384,6 +3538,10 @@ namespace UniverseCreator.TerrainSystem
                             catch (System.Exception ex) { readinessFailure = "After-settle dependency failed: " + ex.Message; throw; } // UC-T09-03: a dequeued failed callback cannot release readiness next pump.
                             firedAfterSettle = true;
                             advancedSettle = true;
+                            if (!StillSettling()) return true;
+#if UNITY_EDITOR
+                            if (archiveCapture?.WaterStep != null) break;
+#endif
                             // Stay in SettlePhaseAfter: the next pump runs the next step.
                             if (pendingAfterSettle.Count > 0) break;
                         }
@@ -3402,7 +3560,18 @@ namespace UniverseCreator.TerrainSystem
                             var body = settleWaterOrder[settleWaterIndex++];
                             if (body != null && body.enabled && body.CarveWorld == o)
                             {
-                                try { body.RefreshOrderedWaterSurface(); }
+                                try
+                                {
+#if UNITY_EDITOR
+                                    // UC repair 37: a final refresh must keep the same ground source
+                                    // as the build, even when some cells have no native TerrainData.
+                                    if (body.shape != UCWaterBody.ShapeMode.RiverSpline &&
+                                        TryGetArchiveSettlementBounds(out _))
+                                        StartArchiveWaterStep(() => body.RebuildArchivedLevelBodyAsync(this, rebuildDig: false));
+                                    else
+#endif
+                                        body.RefreshOrderedWaterSurface();
+                                }
                                 catch (System.Exception ex) { readinessFailure = "Water surface failed on '" + body.name + "': " + ex.Message; throw; } // UC-T09-03: preserve the existing error path and hold presentation after retirement.
                             }
                             advancedSettle = true; break;
@@ -3419,8 +3588,15 @@ namespace UniverseCreator.TerrainSystem
                             UniverseCreator.PluginContract.UCPluginContext endCtx =
                                 bakePluginCtx ?? BuildPluginContext(o);
                             UniverseCreator.Plugins.UCPluginBakeBridge.FireBakeEnd(endCtx);
+                            if (!StillSettling()) return true;
                             UniverseCreator.Plugins.UCPluginBakeBridge.FireWorldDataReady(endCtx);
+                            if (!StillSettling()) return true;
                         }
+
+#if UNITY_EDITOR
+                        // UC repair 37: hooks can change accepted ground just like the water callbacks.
+                        if (archiveCapture != null && !PumpArchiveSurfaceRefresh(o)) return wrote || firedAfterSettle || advancedSettle;
+#endif
 
                         settlePhase = 0;   // settle complete - queue drained
                         settleWaterOrder = null; settleWaterIndex = 0; // UC-T04-07: release borrowed scene references at retirement.
@@ -3510,7 +3686,7 @@ namespace UniverseCreator.TerrainSystem
                 body.RebuildSurface();
             }
 
-            if (moved) ReapplyCarves();
+            if (moved) ReapplySettledCarves();
 
         }
 
@@ -4224,12 +4400,28 @@ namespace UniverseCreator.TerrainSystem
         //  WIREFRAME PREVIEW
         // =====================================================================
 
-        // Only active cold builds need a stand-in. Retire its mesh with the work so
-        // preview resources scale with the in-flight chunks rather than the full grid.
+        // Task 37: show the active Editor cell even when its previous surface is still visible.
         private void ShowWireframe(UniverseCreatorObject o, Chunk c)
         {
-            if (!o.showWireframePreview || c.go == null || HasAcceptedTerrain(o, c) ||
-                !WantsChunkVisible(o, c, o.ShouldRenderWholeWorld())) return;
+            if (!o.showWireframePreview || c.go == null) return;
+
+#if UNITY_EDITOR
+            if (!Application.isPlaying)
+            {
+                // Task 37: show build progress for archived and inactive cells without a shader
+                // or a scene object that could intercept terrain picking or render in Game view.
+                c.wireframeVertices = ChunkWireframePreview.BuildSceneVertices(
+                    HasAcceptedTerrain(o, c) ? c.data : null, o.GetChunkSize());
+                if (!sceneWireframes.Contains(c))
+                {
+                    if (sceneWireframes.Count == 0) UnityEditor.SceneView.duringSceneGui += DrawSceneWireframes;
+                    sceneWireframes.Add(c);
+                }
+                UnityEditor.SceneView.RepaintAll();
+                return;
+            }
+#endif
+            if (HasAcceptedTerrain(o, c) || !WantsChunkVisible(o, c, o.ShouldRenderWholeWorld())) return;
 
             if (wireframeMaterial == null)
                 wireframeMaterial = ChunkWireframePreview.CreateFallbackMaterial(wireframePreviewColour);
@@ -4275,8 +4467,43 @@ namespace UniverseCreator.TerrainSystem
             c.wireframeRenderer.enabled = true;
         }
 
+#if UNITY_EDITOR
+        internal int SceneWireframeCount => sceneWireframes.Count;
+
+        internal bool TryGetSceneWireframe(Coord cell, out IReadOnlyList<Vector3> vertices)
+        {
+            vertices = byCell.TryGetValue(cell, out Chunk chunk) ? chunk.wireframeVertices : null;
+            return vertices != null;
+        }
+
+        private void DrawSceneWireframes(UnityEditor.SceneView view)
+        {
+            if (Event.current.type != EventType.Repaint || Application.isPlaying || Owner == null || !Owner.showWireframePreview) return;
+            var previousDepth = UnityEditor.Handles.zTest;
+            UnityEditor.Handles.zTest = UnityEngine.Rendering.CompareFunction.Always;
+            try
+            {
+                foreach (Chunk chunk in sceneWireframes)
+                {
+                    if (chunk.go == null) continue;
+                    using (new UnityEditor.Handles.DrawingScope(wireframePreviewColour, chunk.go.transform.localToWorldMatrix))
+                        ChunkWireframePreview.DrawSceneGrid(chunk.wireframeVertices);
+                }
+            }
+            finally { UnityEditor.Handles.zTest = previousDepth; }
+        }
+#endif
+
         private void HideWireframe(Chunk c)
         {
+#if UNITY_EDITOR
+            if (sceneWireframes.Remove(c))
+            {
+                if (sceneWireframes.Count == 0) UnityEditor.SceneView.duringSceneGui -= DrawSceneWireframes;
+                c.wireframeVertices = null;
+                UnityEditor.SceneView.RepaintAll();
+            }
+#endif
             if (c.wireframeFilter == null) return;
             GameObject holder = c.wireframeFilter.gameObject;
             Mesh mesh = c.wireframeFilter.sharedMesh;
@@ -4389,7 +4616,25 @@ namespace UniverseCreator.TerrainSystem
         ///
         /// Returns the number of chunks rewritten.
         /// </summary>
-        public int ReapplyCarves()
+        public int ReapplyCarves() => ReapplyCarves(stitch: true);
+
+        // UC repair 37: the settlement pump waits for both native and archived cuts.
+        internal void ReapplySettledCarves()
+        {
+#if UNITY_EDITOR
+            if (TryGetArchiveSettlementBounds(out _))
+            {
+                StartArchiveWaterStep(ReapplyArchivedCarvesAsync);
+                return;
+            }
+#endif
+            ReapplyCarves();
+        }
+
+        private static bool HasAttachedTerrain(Chunk chunk) => chunk != null && chunk.data != null &&
+            chunk.terrain != null && chunk.terrain.terrainData == chunk.data;
+
+        private int ReapplyCarves(bool stitch)
         {
             UniverseCreatorObject o = Owner;
             if (o == null) return 0;
@@ -4406,7 +4651,7 @@ namespace UniverseCreator.TerrainSystem
             for (int i = 0; i < pool.Count; i++)
             {
                 Chunk c = pool[i];
-                if (c.data == null || !c.applied) continue;
+                if (!c.applied || !HasAttachedTerrain(c)) continue;
 
                 Bounds bounds = ChunkWorldBounds(c);
                 metresPerSample = bounds.size.x / (c.data.heightmapResolution - 1); // UC-T04-03: re-cut the actual native LOD lattice, not the world's highest-resolution setting.
@@ -4425,7 +4670,14 @@ namespace UniverseCreator.TerrainSystem
                 bool affected = WaterCarveRegistry.CountAffecting(o, bounds) > 0
                                 || TerrainShapeApplier.Affects(shapeRequests, bounds,
                                     liveHeights, o.maxHeightMeters, metresPerSample); // UC-T04-03: request bounds and excavation share the same accepted cell spacing.
-                if (!affected && !ChunkDiffersFromGraph(c)) continue;
+                bool needsFill;
+#if UNITY_EDITOR
+                bool archived = archiveCapture != null && archiveCapture.Run.Equals(c.publicationRun);
+                needsFill = !affected && (archived ? c.archiveCarveOrShape : ChunkDiffersFromGraph(c));
+#else
+                needsFill = !affected && ChunkDiffersFromGraph(c);
+#endif
+                if (!affected && !needsFill) continue;
 
                 // FIRST CUT INTO A CELL NO BODY HAD REACHED BEFORE.
                 //
@@ -4454,26 +4706,7 @@ namespace UniverseCreator.TerrainSystem
                 // time. The snapshot is never written to - only ever copied from.
                 float[,] heights = CloneHeights(c.graphHeights);
 
-                WaterCarveRegistry.ApplyAll(o, heights, bounds, metresPerSample);
-
-                // Same order as the full bake in ApplyOutputs: conform a path tool's roads
-                // after the dig, before the hand sculpt, so a re-cut reproduces exactly what
-                // a full regenerate would have written into this cell - no less, no more.
-                if (shapeRequests != null)
-                    TerrainShapeApplier.ApplyAll(shapeRequests, heights, bounds, metresPerSample, o.maxHeightMeters);
-
-                if (o.overrideLayer != null && !o.overrideLayer.IsEmpty)
-                    o.overrideLayer.ApplyTo(heights, bounds, metresPerSample);
-
-                // Same gate ApplyOutputs applies, because this is the second door into
-                // SetHeights and it bypasses ApplyOutputs entirely. Both writers above
-                // are ordinary arithmetic on a depth and a distance, so both can produce
-                // a NaN from a degenerate spline or a zero-width body - and a NaN here
-                // reaches the surface exactly as readily as one from the node graph.
-                // A safeguard that only covers the path you remembered is not one.
-                HeightGuard.Guard(heights, metresPerSample, o.maxHeightMeters,
-                                  "the chunk at cell " + c.cell.x + "," + c.cell.z
-                                  + " during a water re-cut", o);
+                ApplyCarvesToHeights(o, c.cell, heights, bounds, metresPerSample, shapeRequests);
 
                 c.data.SetHeightsDelayLOD(0, 0, heights);
                 c.data.SyncHeightmap();
@@ -4481,6 +4714,14 @@ namespace UniverseCreator.TerrainSystem
                 // The new baseline, so a later CaptureManualEdits does not read the
                 // dig itself as something the user sculpted by hand.
                 c.appliedHeights = c.data.GetHeights(0, 0, c.data.heightmapResolution, c.data.heightmapResolution); // UC-T08-15: exclude native upload rounding from later sculpt capture.
+#if UNITY_EDITOR
+                if (archived)
+                {
+                    c.archiveCarveOrShape = affected;
+                    SeamWelder.Capture(c.appliedHeights, c.edges); // Neighbours must see the new water cut along this edge.
+                }
+                MarkArchiveSurfaceChanged(c);
+#endif
                 c.scatterGroundDirty = true; // UC-T06-07: water/plugin re-cuts change final contact without reseeding placement.
                 RefreshAcceptedGround(c); // UC-T03-10: water/path/sculpt re-cuts cannot leave stale channel bed or normal metadata.
 
@@ -4489,14 +4730,31 @@ namespace UniverseCreator.TerrainSystem
                 // weight. Releasing it also settles the loop: with it gone, both tests
                 // above are false next time and the cell stops being rewritten on every
                 // drain. If a body is dragged back in later, the adopt above rebuilds it.
+#if UNITY_EDITOR
+                if (!affected && !archived) c.graphHeights = null;
+#else
                 if (!affected) c.graphHeights = null;
+#endif
 
                 rewritten++;
             }
 
-            if (rewritten > 0) StitchGrid();
+            if (rewritten > 0 && stitch) StitchGrid();
 
             return rewritten;
+        }
+
+        // UC repair 37: replay the native bake order for both resident and saved ground.
+        private static void ApplyCarvesToHeights(UniverseCreatorObject world, Coord cell, float[,] heights,
+            Bounds bounds, float metresPerSample, IReadOnlyList<TerrainShapeRequest> shapeRequests)
+        {
+            WaterCarveRegistry.ApplyAll(world, heights, bounds, metresPerSample);
+            if (shapeRequests != null)
+                TerrainShapeApplier.ApplyAll(shapeRequests, heights, bounds, metresPerSample, world.maxHeightMeters);
+            if (world.overrideLayer != null && !world.overrideLayer.IsEmpty)
+                world.overrideLayer.ApplyTo(heights, bounds, metresPerSample);
+            HeightGuard.Guard(heights, metresPerSample, world.maxHeightMeters,
+                "the chunk at cell " + cell.x + "," + cell.z + " during a water re-cut", world);
         }
 
         /// <summary>True when the live terrain no longer matches the undug ground it was
@@ -4723,6 +4981,9 @@ namespace UniverseCreator.TerrainSystem
                         solid[z, x] = true;
 
                 c.data.SetHoles(0, 0, solid);
+#if UNITY_EDITOR
+                MarkArchiveSurfaceChanged(c);
+#endif
                 c.hasCarves = false;
                 return;
             }
@@ -4758,6 +5019,9 @@ namespace UniverseCreator.TerrainSystem
             }
 
             c.data.SetHoles(0, 0, map);
+#if UNITY_EDITOR
+            MarkArchiveSurfaceChanged(c);
+#endif
             c.hasCarves = true;
         }
 
@@ -4905,45 +5169,54 @@ namespace UniverseCreator.TerrainSystem
             float cellSize = o.GetChunkSize();
             if (cellSize <= 0f) return false;
 
-            for (int i = 0; i < pool.Count; i++)
-            {
-                Chunk c = pool[i];
-                if (c == null || c.graphHeights == null || c.go == null) continue;
-
-                Vector3 origin = c.go.transform.position;
-
-                float u = (worldX - origin.x) / cellSize;
-                float v = (worldZ - origin.z) / cellSize;
-                if (u < 0f || u > 1f || v < 0f || v > 1f) continue;
-
-                int resZ = c.graphHeights.GetLength(0);
-                int resX = c.graphHeights.GetLength(1);
-                if (resZ < 2 || resX < 2) continue;
-
-                float fx = u * (resX - 1);
-                float fz = v * (resZ - 1);
-
-                int x0 = (int)fx; if (x0 > resX - 2) x0 = resX - 2;
-                int z0 = (int)fz; if (z0 > resZ - 2) z0 = resZ - 2;
-
-                float tx = fx - x0;
-                float tz = fz - z0;
-
-                // Bilinear, to match what GetInterpolatedHeight does to the live
-                // heightfield - so a pristine answer and a dug answer are measured the
-                // same way and can be compared metre for metre.
-                float h = Mathf.Lerp(
-                    Mathf.Lerp(c.graphHeights[z0, x0], c.graphHeights[z0, x0 + 1], tx),
-                    Mathf.Lerp(c.graphHeights[z0 + 1, x0], c.graphHeights[z0 + 1, x0 + 1], tx),
-                    tz);
-
-                float span = c.data != null ? c.data.size.y : o.maxHeightMeters;
-
-                worldY = origin.y + h * span;
+            // UC repair 37: water fitting reads many points in the same grid. Use the
+            // cell index for interiors and keep the existing pool order for shared edges.
+            Chunk indexed = ChunkAtWorld(worldX, worldZ);
+            if (TrySampleChunkGraphHeight(indexed, worldX, worldZ, cellSize, o.maxHeightMeters, true, out worldY))
                 return true;
-            }
+
+            for (int i = 0; i < pool.Count; i++)
+                if (TrySampleChunkGraphHeight(pool[i], worldX, worldZ, cellSize, o.maxHeightMeters, false, out worldY))
+                    return true;
 
             return false;
+        }
+
+        private static bool TrySampleChunkGraphHeight(Chunk chunk, float worldX, float worldZ,
+            float cellSize, float maxHeight, bool interiorOnly, out float worldY)
+        {
+            worldY = 0f;
+            float[,] heights = chunk?.graphHeights;
+            if (heights == null || chunk.go == null || heights.GetLength(0) < 2 || heights.GetLength(1) < 2) return false;
+
+            Vector3 origin = chunk.go.transform.position;
+            float u = (worldX - origin.x) / cellSize;
+            float v = (worldZ - origin.z) / cellSize;
+            if (!(u >= 0f && u <= 1f && v >= 0f && v <= 1f)) return false;
+            if (interiorOnly && (u == 0f || u == 1f || v == 0f || v == 1f)) return false;
+
+            float span = chunk.data != null ? chunk.data.size.y : maxHeight;
+            worldY = origin.y + SampleHeightLattice(heights, u, v) * span;
+            return true;
+        }
+
+        private static float SampleHeightLattice(float[,] heights, float u, float v)
+        {
+            int resZ = heights.GetLength(0);
+            int resX = heights.GetLength(1);
+            float fx = u * (resX - 1);
+            float fz = v * (resZ - 1);
+            int x0 = Mathf.Min((int)fx, resX - 2);
+            int z0 = Mathf.Min((int)fz, resZ - 2);
+            float tx = fx - x0;
+            float tz = fz - z0;
+
+            // Keep the same bilinear sampling as the native surface when comparing
+            // the pristine graph and a carved riverbed.
+            return Mathf.Lerp(
+                Mathf.Lerp(heights[z0, x0], heights[z0, x0 + 1], tx),
+                Mathf.Lerp(heights[z0 + 1, x0], heights[z0 + 1, x0 + 1], tx),
+                tz);
         }
 
         // =====================================================================
@@ -5086,6 +5359,10 @@ namespace UniverseCreator.TerrainSystem
         public void CancelAll()
         {
             generationCompletionPending = false; // UC repair 35: cancellation/replacement cannot announce a retired build as complete.
+#if UNITY_EDITOR
+            sceneArchiveRestorePending = false;
+            RetireArchiveCapture();
+#endif
             DisposeResidencyCommit(); // UC-T09-04: retire detached uploads before cancelling their holder's generation.
             DisposeFarCommit();
             CancelLanding(landingId); // UC-T09-03: a rebuild/rebind cannot silently reuse a previous landing contract.

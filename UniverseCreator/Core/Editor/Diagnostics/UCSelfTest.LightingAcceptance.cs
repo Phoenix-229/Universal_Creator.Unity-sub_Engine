@@ -21,6 +21,7 @@ namespace UniverseCreator.Editor.Diagnostics
                 ("UC-T08-02 shared clock", TestWorldClockContinuation), ("UC-T08-03/04 baseline and terrain correction", TestClimateBaselineContracts),
                 ("UC-T08-05 regional consumers", TestRegionalEnvironmentConsumers), ("UC-T08-06 moving weather", TestWeatherRegionTransitions),
                 ("UC-T08-07 coherent lighting", TestEnvironmentLightingSamples), ("continuous sky and moon", TestContinuousSkyLighting),
+                ("horizon exposure", TestHorizonExposure), ("daylight lunar handover", TestDaylightLunarHandover), // UC repair 36: include the actual reported band in this gate.
                 ("metered daylight and seasons", TestMeteredDaylightAndSeasons), // UC midday repair: run independent photometric and motion regressions in this gate too.
                 ("catalog stars", TestCatalogStars), // UC celestial repair: the full and focused gates exercise the same production owner.
                 ("UC-T08-08 bounded effects", TestBoundedEnvironmentEffects),

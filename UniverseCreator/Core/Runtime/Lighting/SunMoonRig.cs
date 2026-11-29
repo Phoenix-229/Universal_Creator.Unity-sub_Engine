@@ -100,13 +100,15 @@ namespace UniverseCreator.TerrainSystem.Lighting
             return (float)(illuminanceLux / (4 * System.Math.PI * sine * sine));
         }
 
-        /// <summary>Peak displayed (post-exposure) channel value allowed for the sun disc.</summary>
-        /// <remarks>The true solar radiance is ~10^8 cd/m2 and saturates every channel, which is why the disc looked pure white
-        /// at every hour. Capping the brightest channel keeps hue: a low, reddened sun stays orange, noon stays warm white.</remarks>
-        internal static float SunDiscDisplayPeak(float sunNormalLux)
+        /// <summary>Applies the authored display ceiling while letting the low solar disc brighten as the beam strengthens.</summary>
+        /// <param name="sunNormalLux">Direct normal solar illuminance in lux after twilight weighting.</param>
+        /// <param name="displayPeak">Maximum linear HDR channel value. Zero disables the artistic ceiling.</param>
+        /// <returns>The display ceiling, or positive infinity for uncapped radiance.</returns>
+        internal static float SunDiscDisplayPeak(float sunNormalLux, float displayPeak)
         {
+            if (displayPeak <= 0f) return float.PositiveInfinity;
             float t = Mathf.Clamp01(sunNormalLux / LightingConstants.NoonClearSkyLux);
-            return Mathf.Lerp(2.5f, 24f, Mathf.Sqrt(t));
+            return displayPeak * Mathf.Lerp(0.25f, 1f, Mathf.Sqrt(t));
         }
 
         /// <summary>Scales a colour down so its brightest channel does not exceed peak, preserving hue.</summary>

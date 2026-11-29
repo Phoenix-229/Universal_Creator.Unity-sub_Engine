@@ -44,6 +44,9 @@ namespace UniverseCreator.TerrainSystem
         public Vector3 worldSize;
         public Vector3 worldPos;
         public Coord chunkCoord;
+#if UNITY_EDITOR && UNITY_EDITOR_WIN
+        internal ThermalErosionNative.Session nativeThermal;
+#endif
     }
 
     /// <summary>
@@ -226,6 +229,11 @@ namespace UniverseCreator.TerrainSystem
                  "tied to world size. 5 keeps a 5x5 window (radius 2) around the player. " +
                  "Odd only, so there is a single centre tile to keep the player in.")]
         public int residentWindowPerSide = 5;
+
+#if UNITY_EDITOR && UNITY_EDITOR_WIN
+        /// <summary>Use the Windows Editor thermal erosion kernel on the next rebuild. Unavailable kernels fall back to managed erosion.</summary>
+        [SerializeField, HideInInspector] internal bool useNativeThermalErosion = true;
+#endif
 
         [Tooltip("Stream a window around the player at runtime instead of holding the whole " +
                  "world. On by default. It only ever engages when the world is bigger than " +
@@ -608,10 +616,10 @@ namespace UniverseCreator.TerrainSystem
             }
         }
 
-        /// <summary>Estimates a payload budget in MiB for accepted terrain and working headroom across the authored grid. Main thread only.</summary>
+        /// <summary>Estimates a payload budget in MiB for native terrain in the resident scope and graph working headroom. Main thread only.</summary>
         public int RecommendedProductMemoryMiB()
         {
-            long cells = (long)chunkCountPerSide * chunkCountPerSide;
+            long cells = BudgetsArchiveWindow ? BufferedArchiveWindowCells : (long)chunkCountPerSide * chunkCountPerSide;
             long res = GetChunkResolution();
             long layers = terrainLayers != null ? System.Math.Max(1, terrainLayers.Length) : 1;
             long perCell = res * res * 8 + (res - 1) * (res - 1) * 2 + 512L * 512L * layers * 8 + res * res * 4 + 64;
@@ -636,6 +644,24 @@ namespace UniverseCreator.TerrainSystem
         /// <summary>Shows each accepted ground chunk during an explicit editor rebuild. Water and dependent work still wait for settlement.</summary>
         [Tooltip("Show each accepted ground chunk during an editor rebuild. Water and dependent content still wait for settlement.")]
         public bool progressiveChunkReveal = true;
+
+        // UC repair 37: opt in on graph worlds larger than the whole-world resolution clamp.
+        [SerializeField, Tooltip("Keep the selected height resolution on large graph worlds. Editor rebuilds save all cells to disk and retain native terrain around the focus.")]
+        private bool fullDetailLargeWorld;
+
+        internal bool UsesFullDetailArchive => fullDetailLargeWorld && graph != null &&
+            chunkCountPerSide > WholeWorldClampGridSide;
+
+        private bool BudgetsArchiveWindow => UsesFullDetailArchive && (!Application.isPlaying || streamingEnabled);
+
+        private int BufferedArchiveWindowCells
+        {
+            get
+            {
+                int side = Mathf.Min(chunkCountPerSide, 2 * GetStreamRadius() + 1);
+                return side * side;
+            }
+        }
 
         /// <summary>Publication authority shared by terrain, material, vegetation and environment work for this world.</summary>
         public WorldGenerationScheduler GenerationScheduler => generationScheduler;
@@ -680,6 +706,12 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         /// <returns>True when generation is requested; false for absent/invalid graphs or no available generation path.</returns>
         public bool RebuildChunks()
+#if UNITY_EDITOR
+            => RebuildChunks(null);
+
+        // UC repair 37: archive generation uses the same sculpt and water settlement as the Inspector.
+        internal bool RebuildChunks(string candidateArchiveRoot)
+#endif
         {
             ChunkManager cm = Chunks;
             // UC-T01-09: reject before initialization, sculpt capture, water hooks or terrain allocation.
@@ -815,14 +847,14 @@ namespace UniverseCreator.TerrainSystem
                         // 1) Spawn the procedural water (ocean now, then one lake per pump),
                         //    reading the final surface. The continuation runs after the last.
                         () => UniverseCreator.TerrainSystem.HydrologyGenerator.GenerateFromNode(
-                            this, hydrologyToRun,
+                            this, hydrologyToRun, cmFinish.GraphLakeReport(hydrologyToRun.id),
                             () =>
                             {
                                 // 2) Fold the fresh basin/shore digs - and the fill-back of
                                 //    any lake the reconcile-down cull removed - into the
                                 //    settled terrain in one synchronous pass. Enqueued as
                                 //    its own pump so the view repaints before the fold-in.
-                                cmFinish.EnqueueAfterSettle(() => cmFinish.ReapplyCarves());
+                                cmFinish.EnqueueAfterSettle(cmFinish.ReapplySettledCarves);
 
                                 // 3) The sea's level has only just been derived, in metres,
                                 //    from the settled surface. Keep the water system in step
@@ -890,11 +922,15 @@ namespace UniverseCreator.TerrainSystem
                     int removedGenerated = 0;
                     cm.RunAfterSettle(
                         () => removedGenerated = UniverseCreator.TerrainSystem.HydrologyGenerator.RemoveAllGenerated(this),
-                        () => { if (removedGenerated > 0) cm.ReapplyCarves(); });
+                        () => { if (removedGenerated > 0) cm.ReapplySettledCarves(); });
                 }
             }
 
-            cm.RebuildAll(run);
+            cm.RebuildAll(run
+#if UNITY_EDITOR
+                , candidateArchiveRoot
+#endif
+                );
             return true;
         }
 
@@ -1054,6 +1090,10 @@ namespace UniverseCreator.TerrainSystem
             s.resolution = GetEffectiveResolution();
             s.maxHeightMeters = maxHeightMeters;
             s.worldSize = worldSize;
+#if UNITY_EDITOR && UNITY_EDITOR_WIN
+            if (useNativeThermalErosion)
+                s.nativeThermal = ThermalErosionNative.Prepare();
+#endif
 
             // Centre the world on the transform, then apply the sampling offset.
             s.worldPos = new Vector3(
@@ -1207,11 +1247,11 @@ namespace UniverseCreator.TerrainSystem
             return span + 1;
         }
 
-        /// <summary>Heightmap samples held in memory across the whole grid.</summary>
+        /// <summary>Estimated heightmap samples in the buffered grid or the bounded archive window.</summary>
         public long GetEstimatedSampleCount()
         {
             long perChunk = (long)GetChunkResolution() * GetChunkResolution();
-            int chunks = chunkCountPerSide * chunkCountPerSide + GetBufferChunkCount();
+            int chunks = GetBudgetedHeightmapCellCount();
             return perChunk * chunks;
         }
 
@@ -1295,7 +1335,7 @@ namespace UniverseCreator.TerrainSystem
         public int GetChunkResolution()
         {
             int res = GetEffectiveResolution();
-            if (chunkCountPerSide <= WholeWorldClampGridSide) return res;
+            if (chunkCountPerSide <= WholeWorldClampGridSide || UsesFullDetailArchive) return res;
 
             // 257 is the working floor for an authoring surface: coarse enough that a
             // large grid fits in memory, fine enough that terrain still reads as terrain.
@@ -1361,13 +1401,13 @@ namespace UniverseCreator.TerrainSystem
         public const int MaxResidentWindowPerSide = 9;
 
         /// <summary>
-        /// Highest 2^n+1 resolution whose full grid fits inside the platform budget.
+        /// Highest 2^n+1 resolution whose buffered grid or archive window fits the platform budget.
         /// Never returns below 33: past that the terrain stops being a surface, and a
         /// world that is coarse is still better than a world that will not load.
         /// </summary>
         public int GetBudgetedResolution()
         {
-            int chunks = chunkCountPerSide * chunkCountPerSide + GetBufferChunkCount();
+            int chunks = GetBudgetedHeightmapCellCount();
             if (chunks < 1) return resolution;
 
             float budgetBytes = PlatformHeightmapBudgetMB * 1024f * 1024f;
@@ -1387,6 +1427,11 @@ namespace UniverseCreator.TerrainSystem
 
             return Mathf.Clamp(snapped, 33, 4097);
         }
+
+        // UC repair 37: archived cells outside the window are stored on disk and do not own resident heightmaps.
+        private int GetBudgetedHeightmapCellCount() => BudgetsArchiveWindow
+            ? BufferedArchiveWindowCells
+            : chunkCountPerSide * chunkCountPerSide + GetBufferChunkCount();
 
         /// <summary>
         /// True when the current settings would allocate more than the platform budget.
@@ -1473,8 +1518,6 @@ namespace UniverseCreator.TerrainSystem
             drawDistance = Mathf.Clamp(drawDistance, 50f, 20000f);
             lodBias = Mathf.Clamp(lodBias, 0.5f, 2f);
             maxConcurrentChunks = Mathf.Clamp(maxConcurrentChunks, 1, 16);
-            RefreshProductMemoryLimit(); // UC fix: inspector edits to the payload budget take effect immediately.
-
             // Resource guard, last so it sees the clamped grid. A 56 km world at a large
             // cell count multiplies into an allocation Unity will attempt and the machine
             // will not survive, so resolution gives way. Only ever lowers: raising the
@@ -1482,6 +1525,7 @@ namespace UniverseCreator.TerrainSystem
             // it was not asked to make.
             int budgeted = GetBudgetedResolution();
             if (budgeted < resolution) resolution = budgeted;
+            RefreshProductMemoryLimit(); // UC fix: apply Inspector edits using the validated settings.
         }
 
         /// <summary>

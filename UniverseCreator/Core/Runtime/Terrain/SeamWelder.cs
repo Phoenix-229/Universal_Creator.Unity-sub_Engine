@@ -63,6 +63,7 @@ namespace UniverseCreator.TerrainSystem
     /// bakes later can weld against this cell without the cell being resident or
     /// its TerrainData being read back through native memory.
     /// </summary>
+    [System.Serializable] // UC repair 37: a disk-backed cell retains its seam samples with its holder.
     public class EdgeSet
     {
         /// <summary>Column x = 0, indexed by z.</summary>
@@ -199,7 +200,10 @@ namespace UniverseCreator.TerrainSystem
         // ------------------------------------------------------------------
 
         /// <summary>Writes an authoritative column into this field's west edge (x = 0).</summary>
-        public static void ApplyWest(float[,] h, float[] source, int feather)
+        public static void ApplyWest(float[,] h, float[] source, int feather) => ApplyWest(h, source, feather, null);
+
+        // UC repair 37: mirror archive edits into the saved native grid at the same indices.
+        internal static void ApplyWest(float[,] h, float[] source, int feather, float[] nativeHeights)
         {
             if (h == null || source == null) return;
             int res = h.GetLength(1);
@@ -213,7 +217,10 @@ namespace UniverseCreator.TerrainSystem
                 int span = Mathf.Min(feather, res - 1);
                 for (int i = 0; i <= span; i++)
                 {
-                    h[z, i] = Mathf.Clamp01(h[z, i] + delta * Falloff(i, feather));
+                    float value = Mathf.Clamp01(i == 0 ? source[z] : h[z, i] + delta * Falloff(i, feather));
+                    if (value == h[z, i]) continue;
+                    h[z, i] = value;
+                    if (nativeHeights != null) nativeHeights[z * res + i] = value;
                 }
             }
         }
@@ -239,7 +246,9 @@ namespace UniverseCreator.TerrainSystem
         }
 
         /// <summary>Writes an authoritative row into this field's south edge (z = 0).</summary>
-        public static void ApplySouth(float[,] h, float[] source, int feather)
+        public static void ApplySouth(float[,] h, float[] source, int feather) => ApplySouth(h, source, feather, null);
+
+        internal static void ApplySouth(float[,] h, float[] source, int feather, float[] nativeHeights)
         {
             if (h == null || source == null) return;
             int res = h.GetLength(1);
@@ -253,7 +262,10 @@ namespace UniverseCreator.TerrainSystem
                 int span = Mathf.Min(feather, res - 1);
                 for (int i = 0; i <= span; i++)
                 {
-                    h[i, x] = Mathf.Clamp01(h[i, x] + delta * Falloff(i, feather));
+                    float value = Mathf.Clamp01(i == 0 ? source[x] : h[i, x] + delta * Falloff(i, feather));
+                    if (value == h[i, x]) continue;
+                    h[i, x] = value;
+                    if (nativeHeights != null) nativeHeights[i * res + x] = value;
                 }
             }
         }
@@ -285,14 +297,20 @@ namespace UniverseCreator.TerrainSystem
         /// boundary row including its two end samples, so a corner set first would
         /// simply be overwritten. cornerX and cornerZ are 0 or res-1.
         /// </summary>
-        public static void ApplyCorner(float[,] h, int cornerX, int cornerZ, float value)
+        public static void ApplyCorner(float[,] h, int cornerX, int cornerZ, float value) =>
+            ApplyCorner(h, cornerX, cornerZ, value, null);
+
+        internal static void ApplyCorner(float[,] h, int cornerX, int cornerZ, float value, float[] nativeHeights)
         {
             if (h == null) return;
             int resZ = h.GetLength(0);
             int resX = h.GetLength(1);
             if (cornerX < 0 || cornerX >= resX || cornerZ < 0 || cornerZ >= resZ) return;
 
-            h[cornerZ, cornerX] = Mathf.Clamp01(value);
+            float clamped = Mathf.Clamp01(value);
+            if (clamped == h[cornerZ, cornerX]) return;
+            h[cornerZ, cornerX] = clamped;
+            if (nativeHeights != null) nativeHeights[cornerZ * resX + cornerX] = clamped;
         }
     }
 }

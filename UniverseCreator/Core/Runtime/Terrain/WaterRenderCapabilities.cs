@@ -7,15 +7,14 @@ namespace UniverseCreator.TerrainSystem
 {
     internal static class WaterRenderCapabilities
     {
-        private static readonly int Depth = Shader.PropertyToID("_UCWaterDepthAvailable");
-        private static readonly int Opaque = Shader.PropertyToID("_UCWaterOpaqueAvailable");
-
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void Initialize()
         {
             RenderPipelineManager.beginCameraRendering -= BeginCamera;
             RenderPipelineManager.beginCameraRendering += BeginCamera;
-            Shader.SetGlobalFloat(Depth, 0); Shader.SetGlobalFloat(Opaque, 0);
+            RenderPipelineManager.endCameraRendering -= EndCamera;
+            RenderPipelineManager.endCameraRendering += EndCamera;
+            UCUnderwaterView.ResetCameraViews();
         }
 
 #if UNITY_EDITOR
@@ -25,16 +24,13 @@ namespace UniverseCreator.TerrainSystem
 
         private static void BeginCamera(ScriptableRenderContext context, Camera camera)
         {
-            var asset = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
-            bool depth = false, opaque = false;
-            if (asset != null && camera != null)
-            {
-                if (camera.TryGetComponent<UniversalAdditionalCameraData>(out var data))
-                { depth = data.requiresDepthTexture; opaque = data.requiresColorTexture; }
-                else
-                { depth = asset.supportsCameraDepthTexture; opaque = asset.supportsCameraOpaqueTexture; }
-            }
-            Shader.SetGlobalFloat(Depth, depth ? 1 : 0); Shader.SetGlobalFloat(Opaque, opaque ? 1 : 0);
+            if (!(GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset asset) || camera == null) return;
+            if (camera.TryGetComponent<UniversalAdditionalCameraData>(out var data))
+                UCUnderwaterView.BeginCameraView(camera, data.requiresDepthTexture, data.requiresColorTexture);
+            else
+                UCUnderwaterView.BeginCameraView(camera, asset.supportsCameraDepthTexture, asset.supportsCameraOpaqueTexture);
         }
+
+        private static void EndCamera(ScriptableRenderContext context, Camera camera) => UCUnderwaterView.EndCameraView(camera);
     }
 }

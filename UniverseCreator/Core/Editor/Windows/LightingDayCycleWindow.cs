@@ -208,22 +208,15 @@ namespace UniverseCreator.Editor.Windows
                 Mathf.Max(elevDeg, LightingConstants.SunColorElevationFloorDeg), airMass, turbidity);
             sun = new Color(sunHue.r * sunLit, sunHue.g * sunLit, sunHue.b * sunLit, 1f);
 
-            Color hue;
-            if (elevDeg >= 0f)
-            {
-                hue = NormalizeHue(SkyModel.SkyRadiance(Vector3.up, sunDir, turbidity));
-            }
-            else if (elevDeg > LightingConstants.AstronomicalTwilightDeg)
-            {
-                Vector3 lowView = SunMoonRig.DirectionToBody(TwilightViewElevDeg, azDeg);
-                Color glow = NormalizeHue(SkyModel.TwilightRadiance(lowView, sunDir, turbidity));
-                hue = glow.maxColorComponent > 1e-4f
-                    ? glow : NormalizeHue(LightingConstants.TwilightSkyColor);
-            }
-            else
-            {
-                hue = NormalizeHue(LightingConstants.TwilightSkyColor);
-            }
+            Vector3 lowView = SunMoonRig.DirectionToBody(TwilightViewElevDeg, azDeg);
+            Color glow = NormalizeHue(SkyModel.TwilightRadiance(lowView, sunDir, turbidity));
+            Color twilightHue = glow.maxColorComponent > 1e-4f
+                ? glow : NormalizeHue(LightingConstants.TwilightSkyColor);
+            Color dayHue = NormalizeHue(SkyModel.SkyRadiance(Vector3.up, sunDir, turbidity));
+            // UC repair 36: the illustrative view changes gradually; geometric sunrise cannot switch its hue in one sample.
+            float dayWeight = Mathf.SmoothStep(0, 1,
+                Mathf.InverseLerp(LightingConstants.CivilTwilightDeg, DaySkyFullElevDeg, elevDeg));
+            Color hue = NormalizeHue(Color.Lerp(twilightHue, dayHue, dayWeight));
 
             float t = Mathf.InverseLerp(LightingConstants.AstronomicalTwilightDeg,
                                         DaySkyFullElevDeg, elevDeg);

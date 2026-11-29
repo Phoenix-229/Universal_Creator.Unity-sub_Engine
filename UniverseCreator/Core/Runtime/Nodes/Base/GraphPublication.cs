@@ -98,12 +98,84 @@ namespace UniverseCreator.Nodes
         { X = x; Z = z; Radius = radius; LeafArea = leafArea; Layer = layer; }
     }
 
-    // UC-T03-08: eligible/achieved lake selection evidence replays with retained masks.
+    // Task 37: selected wet samples replay with the report during cold and retained height evaluation.
     internal sealed class LakeDistributionGraphPublication : GraphPublication
     {
         private readonly TerrainSystem.LakeDistributionReport report;
-        internal LakeDistributionGraphPublication(string key, TerrainSystem.LakeDistributionReport report) : base(key)
-        { this.report = report ?? throw new ArgumentNullException(nameof(report)); }
+        private readonly uint[] wetSamples;
+        private readonly Vector3 origin, size;
+        private readonly int width, height;
+
+        private LakeDistributionGraphPublication(string key, TerrainSystem.LakeDistributionReport report,
+            Matrix ground, uint[] wetSamples) : base(key)
+        {
+            this.report = report;
+            this.wetSamples = wetSamples;
+            origin = ground.worldPos;
+            size = ground.worldSize;
+            width = ground.rect.size.x;
+            height = ground.rect.size.z;
+        }
+
+        internal static void Publish(TileData tile, string key, TerrainSystem.LakeDistributionReport report,
+            Matrix ground, WorldDrainage drainage, float[] levels, Matrix inputMask, StopToken stop)
+        {
+            int width = ground.rect.size.x;
+            int height = ground.rect.size.z;
+            Vector2 pitch = ground.PixelSize;
+            Vector3 origin = ground.worldPos;
+            int words = (ground.arr.Length + 31) / 32;
+            uint[] wet = null;
+            using var memory = report.SelectedCount > 0 ? tile.ReserveProductMemory(40L + words * 4L) : null;
+            foreach (var basin in report.Basins)
+            {
+                // Search bounds only limit iteration. Each protected sample must also be in a
+                // selected wet solve cell, below its water plane, and allowed by the input mask.
+                float reach = basin.SearchHalfExtent;
+                int x0 = Mathf.Max(0, Mathf.CeilToInt((basin.Floor.x - reach - origin.x) / pitch.x));
+                int x1 = Mathf.Min(width - 1, Mathf.FloorToInt((basin.Floor.x + reach - origin.x) / pitch.x));
+                int z0 = Mathf.Max(0, Mathf.CeilToInt((basin.Floor.z - reach - origin.z) / pitch.y));
+                int z1 = Mathf.Min(height - 1, Mathf.FloorToInt((basin.Floor.z + reach - origin.z) / pitch.y));
+                if (x0 > x1) continue;
+                for (int z = z0; z <= z1; z++)
+                {
+                    if (stop != null && stop.StopRequested) return;
+                    float worldZ = origin.z + z * pitch.y;
+                    for (int x = x0; x <= x1; x++)
+                    {
+                        int i = z * width + x;
+                        if (inputMask != null && !(inputMask.arr[i] > 0f)) continue;
+                        int cell = drainage.NearestCell(origin.x + x * pitch.x, worldZ);
+                        float surface = levels[cell];
+                        if (surface <= drainage.height.arr[cell] || surface <= ground.arr[i]) continue;
+                        wet ??= new uint[words];
+                        wet[i >> 5] |= 1u << (i & 31);
+                    }
+                }
+            }
+            var publication = new LakeDistributionGraphPublication(key, report, ground, wet);
+            tile.TrackProductMemory(publication, key);
+            tile.AddPublication(publication);
+        }
+
+        internal void RestoreBed(Matrix composed, Matrix guarded, StopToken stop)
+        {
+            if (wetSamples == null || composed.rect.size.x != width || composed.rect.size.z != height ||
+                !composed.worldPos.Equals(origin) || !composed.worldSize.Equals(size)) return;
+            for (int word = 0; word < wetSamples.Length; word++)
+            {
+                if (stop != null && (word & 255) == 0 && stop.StopRequested) return;
+                uint bits = wetSamples[word];
+                if (bits == 0) continue;
+                for (int bit = 0; bits != 0; bit++, bits >>= 1)
+                {
+                    if ((bits & 1u) == 0) continue;
+                    int index = (word << 5) + bit;
+                    guarded.arr[index] = composed.arr[index] + composed.TrenchCut(index);
+                }
+            }
+        }
+
         internal override void ReplayEvaluation(TileData tile) { tile.outputs.lakeDistributionReports[Key] = report; }
     }
 

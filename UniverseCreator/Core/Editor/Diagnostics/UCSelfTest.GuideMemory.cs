@@ -8,7 +8,9 @@ using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using UniverseCreator.Editor.Utilities;
 using UniverseCreator.Nodes;
 using UniverseCreator.TerrainSystem;
@@ -199,21 +201,52 @@ namespace UniverseCreator.Editor.Diagnostics
         /// <exception cref="InvalidOperationException">Called outside isolated batch mode.</exception>
         public static void RunGuideNativeMemoryBatch() => RunGuideNativeMemory(6, 513);
 
-        /// <summary>Checks cold preview, progressive native acceptance and settlement on a small Green Coast grid in isolated batch mode.</summary>
+        /// <summary>Checks cold preview, progressive native acceptance, seam welding and a sculpted rebuild on a small Green Coast grid in isolated batch mode.</summary>
         /// <exception cref="InvalidOperationException">Called outside isolated batch mode.</exception>
-        public static void RunGuideNativeProgressBatch() => RunGuideNativeMemory(2, 65);
+        public static void RunGuideNativeProgressBatch() => RunGuideNativeMemory(2, 65, verifySculptedRebuild: true);
+
+        /// <summary>Verifies capture, final publication and carve readback from a real Green Coast rebuild in isolated batch mode.</summary>
+        /// <exception cref="InvalidOperationException">Called outside isolated batch mode.</exception>
+        public static void RunGuideArchiveCaptureBatch() => RunGuideNativeMemory(2, 65, verifyArchiveCapture: true);
 
         /// <summary>Times the first four 513-sample commits of a cold 6 km Green Coast rebuild, then cancels and retires the remaining work.</summary>
         /// <exception cref="InvalidOperationException">Called outside isolated batch mode.</exception>
         public static void RunGuideNativeTimingBatch() => RunGuideNativeMemory(6, 513, 4);
 
-        private static async void RunGuideNativeMemory(int side, int samples, int timingCells = 0)
+        /// <summary>Checks opt-in Editor generation at 30 km and 513 height samples through the first four archive captures.</summary>
+        public static void RunGuideArchiveLargeSmokeBatch() => RunGuideNativeMemory(30, 513, 4, fullDetailArchive: true);
+
+        /// <summary>Measures a 400-cell Green Coast archive using 1 km cells, 513 heights and 512-cell drainage grids.</summary>
+        public static void RunGuideArchive20KmBatch() => RunGuideNativeMemory(20, 513, fullDetailArchive: true);
+
+        /// <summary>Measures a 900-cell Green Coast archive using 1 km cells, 513 heights and 512-cell drainage grids.</summary>
+        public static void RunGuideArchive30KmBatch() => RunGuideNativeMemory(30, 513, fullDetailArchive: true);
+
+        private static async void RunGuideNativeMemory(int side, int samples, int timingCells = 0, bool verifySculptedRebuild = false,
+            bool verifyArchiveCapture = false, bool fullDetailArchive = false)
         {
             if (!Application.isBatchMode) throw new InvalidOperationException("Native guide acceptance requires isolated batch mode.");
             checks = 0; failures.Clear();
+            await CheckGuideNativeMemory(side, samples, timingCells, verifySculptedRebuild, verifyArchiveCapture, fullDetailArchive);
+            Console.WriteLine(Report(failures.Count == 0));
+            EditorApplication.Exit(failures.Count == 0 ? 0 : 1);
+        }
+
+        // Task 37: the hybrid suite uses the same production fixture without exiting the Editor.
+        private static async Task CheckGuideNativeMemory(int side, int samples, int timingCells = 0,
+            bool verifySculptedRebuild = false, bool verifyArchiveCapture = false, bool fullDetailArchive = false,
+            bool thermalAcceleration = false, Action<Terrain[], long> captureThermalWorld = null,
+            Action beginThermalWorld = null)
+        {
             GameObject root = null;
             ChunkManager manager = null;
             ProductMemoryBudget memory = null;
+            string archiveRoot = verifyArchiveCapture ? Path.Combine(Path.GetDirectoryName(Application.dataPath), "Temp",
+                "UC_TerrainCapture_" + Guid.NewGuid().ToString("N")) : null;
+            string archiveSceneFolder = verifyArchiveCapture ? "Assets/UCArchiveReopen_" + Guid.NewGuid().ToString("N") : null;
+            string[] publishedArchiveFiles = null;
+            Action releaseDetachedProbe = null;
+            Action verifyRestoredProbe = null;
             var graphs = new List<Graph>();
             var timer = System.Diagnostics.Stopwatch.StartNew();
             try
@@ -228,13 +261,57 @@ namespace UniverseCreator.Editor.Diagnostics
                 var world = root.AddComponent<UniverseCreatorObject>(); world.enabled = false; world.autoRegenerate = false;
                 world.graph = graphs.Single(g => g.Domain == UCGraphDomain.TerrainWater);
                 world.worldSizeKm = side; world.chunkCountPerSide = side; world.resolution = samples; world.maxHeightMeters = 900;
-                world.progressiveChunkReveal = true; world.showWireframePreview = true;
+                if (verifySculptedRebuild)
+                    Check(world.progressiveChunkReveal && world.showWireframePreview,
+                        "Task 37 a new world enables progressive reveal and the Scene view wireframe by default.");
                 world.maxConcurrentChunks = 1; world.generateCollider = true;
+#if UNITY_EDITOR_WIN
+                world.useNativeThermalErosion = thermalAcceleration;
+#endif
+                if (captureThermalWorld != null)
+                {
+                    world.seed = 12345;
+                    foreach (Generator node in world.graph.nodes)
+                    {
+                        FieldInfo field = node.GetType().GetField("drainageResolution") ?? node.GetType().GetField("solveResolution");
+                        if (field?.FieldType == typeof(int)) field.SetValue(node, 512);
+                    }
+                }
+                if (fullDetailArchive)
+                {
+                    var settings = new SerializedObject(world);
+                    settings.FindProperty("fullDetailLargeWorld").boolValue = true;
+                    settings.ApplyModifiedPropertiesWithoutUndo();
+                    world.chunkSizeMeters = 1000;
+                    world.residentWindowPerSide = 5;
+                    world.bufferRingWidth = 1;
+                    world.previewQuality = PreviewQuality.Full;
+                    world.ValidateSettings();
+                    Check(world.UsesFullDetailArchive && world.chunkCountPerSide == side && world.GetChunkSize() == 1000f &&
+                        world.resolution == samples && world.GetEstimatedSampleCount() == 49L * samples * samples,
+                        "UC guide archive: Inspector validation preserves full detail and budgets the 49-cell native window.");
+                    foreach (Generator node in world.graph.nodes)
+                    {
+                        FieldInfo field = node.GetType().GetField("drainageResolution") ?? node.GetType().GetField("solveResolution");
+                        if (field?.FieldType != typeof(int)) continue;
+                        field.SetValue(node, 512);
+                        Console.WriteLine($"UC_GUIDE_ARCHIVE_DRAINAGE cellSide={side} node={node.id} field={field.Name} samples={field.GetValue(node)}");
+                    }
+                }
+                if (verifyArchiveCapture)
+                {
+                    AssetDatabase.CreateFolder("Assets", archiveSceneFolder.Substring(7));
+                    var authoredLayer = new TerrainLayer { name = "UC authored archive layer", tileSize = new Vector2(8f, 11f) };
+                    AssetDatabase.CreateAsset(authoredLayer, archiveSceneFolder + "/Authored.terrainlayer");
+                    world.terrainLayers = new[] { authoredLayer };
+                }
                 // UC repair 30: an explicit test setting, never a hidden expansion of saved 256/512 limits.
                 typeof(UniverseCreatorObject).GetField("productMemoryBudgetMiB", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(world, 1536);
                 memory = world.ProductMemory;
-                Check(memory.LimitBytes == 1536L * 1024 * 1024 && world.GetEffectiveResolution() == samples,
-                    "UC guide native: explicit budget and authored " + samples + " height samples are honored.");
+                Check(memory.LimitBytes == 1536L * 1024 * 1024 && world.GetChunkResolution() == samples,
+                    "UC guide native: explicit budget and native " + samples + " height samples are honored.");
+                if (world.GetChunkResolution() != samples)
+                    throw new InvalidOperationException($"Native guide fixture requests {samples} samples, but this world allocates {world.GetChunkResolution()}.");
                 var weather = root.AddComponent<UCWeatherSystemManager>(); weather.enabled = false;
                 var bindings = root.AddComponent<UCWorldGraphBindings>();
                 bindings.LightingGraph = graphs.Single(g => g.Domain == UCGraphDomain.LightingClimateWeather);
@@ -248,8 +325,19 @@ namespace UniverseCreator.Editor.Diagnostics
                 UCGenerationMetrics metrics = world.GenerationScheduler.Metrics;
                 metrics.Enabled = true;
                 metrics.Scenario = "Green Coast cold rebuild";
-                manager.RebuildAll();
-                int cellCount = side * side, accepted, settleCalls = 0, acceptedAtSettle = 0;
+                if (fullDetailArchive)
+                {
+                    await MeasureGuideArchiveAsync(world, manager, timer, timingCells);
+                    return;
+                }
+                beginThermalWorld?.Invoke();
+                if (captureThermalWorld != null) timer.Restart();
+                manager.RebuildAll(default, archiveRoot);
+                int cellCount = side * side, accepted, settleCalls = 0, acceptedAtSettle = 0, capturedAtSettle = 0;
+                long stitchesAtSettle = 0;
+                Terrain archiveProbe = null;
+                int probeX = 0, probeZ = 0;
+                float beforeCarve = 0, pristine = 0;
                 GenerationRunId run = world.GenerationScheduler.CurrentRun;
                 int ObserveAcceptance(out int visible, out int visibleWhilePending)
                 {
@@ -265,16 +353,65 @@ namespace UniverseCreator.Editor.Diagnostics
                         }
                     return count;
                 }
-                manager.RunAfterSettle(() => { settleCalls++; acceptedAtSettle = ObserveAcceptance(out _, out _); });
-                bool sawColdPreview = false, sawEarlyGround = false;
+                manager.EnqueueAfterSettle(() =>
+                {
+                    settleCalls++;
+                    acceptedAtSettle = ObserveAcceptance(out _, out _);
+                    capturedAtSettle = manager.CapturedArchiveCellCount;
+                    stitchesAtSettle = manager.CommitMetrics.Count(ChunkCommitStage.Stitch);
+                });
+                if (verifyArchiveCapture) releaseDetachedProbe = QueueGuideDetachedCarveCheck(root, world, manager, samples, out verifyRestoredProbe);
+                manager.EnqueueAfterSettle(() =>
+                {
+                    if (!verifyArchiveCapture) return;
+                    Check(Directory.GetFiles(archiveRoot, "revision", SearchOption.AllDirectories).Length == 0,
+                        "UC guide archive: terrain revision stays private during the settlement callbacks.");
+                    Check(manager.OpenAcceptedTerrainArchive(out _) == null,
+                        "UC guide archive: an unfinished candidate cannot replace the saved scene reference.");
+
+                    // UC repair 37: place a late basin and a small opening in the lowest
+                    // coordinate. Both changes happen after the initial cell capture.
+                    archiveProbe = root.GetComponentsInChildren<Terrain>()
+                        .OrderBy(ground => ground.transform.position.x).ThenBy(ground => ground.transform.position.z).First();
+                    TerrainData data = archiveProbe.terrainData;
+                    float[,] heights = data.GetHeights(0, 0, samples, samples);
+                    for (int z = samples / 4; z < 3 * samples / 4; z++)
+                        for (int x = samples / 4; x < 3 * samples / 4; x++)
+                            if (heights[z, x] > beforeCarve)
+                            {
+                                beforeCarve = heights[z, x]; probeX = x; probeZ = z;
+                            }
+
+                    Vector3 origin = archiveProbe.transform.position;
+                    float spacing = data.size.x / (samples - 1);
+                    Vector3 point = origin + new Vector3(probeX * spacing, 0, probeZ * spacing);
+                    bool sampled = manager.TrySampleGraphHeight(point.x, point.z, out pristine);
+                    Check(sampled && beforeCarve > 0, "UC guide archive: late basin has elevated native ground and a pristine graph sample.");
+                    var layer = new WaterCarveLayer
+                    {
+                        surfaceY = origin.y + beforeCarve * data.size.y / 2, maxDepthMetres = 5, shoreRunMetres = 3 * spacing,
+                        ruggednessMetres = 0, basinIrregularity = 0, bevelMetres = 0, corridorMetres = 0
+                    };
+                    Vector3 east = Vector3.right * (4 * spacing), north = Vector3.forward * (4 * spacing);
+                    layer.ringPoints.AddRange(new[] { point - east - north, point - east + north, point + east + north, point + east - north });
+                    layer.RecomputeBounds();
+                    var carver = new ReadProfileCarver { CarveWorld = world, CarveLayer = layer };
+                    WaterCarveRegistry.Register(carver);
+                    try { Check(manager.ReapplyCarves() == 1, "UC guide archive: the late basin re-cuts its own cell without re-uploading dry ground."); }
+                    finally { WaterCarveRegistry.Unregister(carver); }
+                    Check(data.GetHoles(probeX, probeZ, 1, 1)[0, 0],
+                        "UC guide archive: the selected quad is solid before the late opening.");
+                    manager.CarveTunnel(new Bounds(point + new Vector3(spacing / 2, data.size.y / 2, spacing / 2),
+                        new Vector3(2 * spacing, data.size.y, 2 * spacing)));
+                });
+                bool sawColdPreview = false, sawEarlyGround = false, sawNextPreview = false;
                 long coldNativeBytes = -1, firstGroundMs = -1;
                 int reported = -1;
                 do
                 {
                     manager.PumpCompleted();
                     accepted = ObserveAcceptance(out int visible, out int visibleWhilePending);
-                    if (!sawColdPreview && accepted == 0 &&
-                        manager.GetComponentsInChildren<MeshRenderer>().Any(renderer => renderer.enabled && renderer.name == "WireframePreview"))
+                    if (!sawColdPreview && accepted == 0 && manager.SceneWireframeCount > 0)
                     {
                         sawColdPreview = true;
                         coldNativeBytes = memory.NativeBytes;
@@ -282,6 +419,8 @@ namespace UniverseCreator.Editor.Diagnostics
                         Check(coldCells.Length == cellCount && coldCells.All(ground => ground.terrainData == null),
                             "UC guide native: active blue preview appears before any native placeholder is attached.");
                     }
+                    if (accepted > 0 && accepted < cellCount && manager.SceneWireframeCount > 0)
+                        sawNextPreview = true;
                     if (!sawEarlyGround && accepted > 0 && accepted < cellCount && visibleWhilePending > 0 && settleCalls == 0)
                     {
                         sawEarlyGround = true;
@@ -302,15 +441,10 @@ namespace UniverseCreator.Editor.Diagnostics
                 }
                 while (manager.IsRebuildingAll || manager.HasWork);
                 Check(sawColdPreview, "UC guide native: cold work has a visible wireframe outside the inactive terrain holder.");
+                if (verifySculptedRebuild)
+                    Check(sawNextPreview, "Task 37 the Scene wireframe advances while accepted ground is already available.");
                 Check(sawEarlyGround, "UC guide native: accepted ground draws before the final terrain and before dependent readiness.");
-                Console.WriteLine($"UC guide native timing: accepted={accepted} firstGroundMs={firstGroundMs} elapsedMs={timer.ElapsedMilliseconds} " +
-                    $"metrics={JsonUtility.ToJson(metrics.Snapshot().Last(record => record.run == run.ToString()))}");
-                foreach (var stage in (ChunkCommitStage[])Enum.GetValues(typeof(ChunkCommitStage)))
-                    Console.WriteLine($"UC guide native stage: {stage} count={manager.CommitMetrics.Count(stage)} maxMs={manager.CommitMetrics.MaximumMilliseconds(stage):F3}");
-                foreach (Generator node in world.graph.nodes)
-                    if (metrics.TryGetNode(run, node.id, out var timing))
-                        Console.WriteLine($"UC guide native node: {node.id} ({node.NodeName}) computes={timing.computes} localHits={timing.localHits} " +
-                            $"retainedHits={timing.retainedHits} inclusiveMs={timing.inclusiveMilliseconds:F3} exclusiveMs={timing.exclusiveMilliseconds:F3}");
+                ReportGuideGenerationTiming(world, manager, run, "UC guide native", accepted, firstGroundMs, timer.ElapsedMilliseconds);
                 if (timingCells > 0)
                 {
                     Check(accepted >= timingCells && settleCalls == 0 && coldNativeBytes == 0,
@@ -325,11 +459,81 @@ namespace UniverseCreator.Editor.Diagnostics
                 }
                 Check(settleCalls == 1 && acceptedAtSettle == cellCount,
                     "UC guide native: hydrology settlement hook runs once after all " + cellCount + " surfaces accept.");
-                Check(!manager.GetComponentsInChildren<MeshRenderer>(true).Any(renderer => renderer.name == "WireframePreview"),
+                if (verifyArchiveCapture)
+                {
+                    verifyRestoredProbe();
+                    string manifest = Directory.GetFiles(archiveRoot, "revision", SearchOption.AllDirectories).Single();
+                    string[] cellFiles = Directory.GetFiles(archiveRoot, "*.ucg", SearchOption.AllDirectories);
+                    publishedArchiveFiles = cellFiles.Append(manifest).ToArray();
+                    Check(capturedAtSettle == cellCount && cellFiles.Length == cellCount,
+                        "UC guide native: all accepted chunks own a complete archive file before settlement.");
+                    long diskBytes = publishedArchiveFiles.Sum(path => new FileInfo(path).Length);
+                    Check(manager.SettledArchiveBytes == diskBytes && diskBytes > 0,
+                        "UC guide archive: published terrain bytes include the final durable cell replacements and manifest.");
+                    Console.WriteLine($"UC guide archive size: cells={cellFiles.Length} heightSamples={samples} archiveBytes={diskBytes}");
+                    Check(stitchesAtSettle == 2L * cellCount,
+                        "UC guide native: the commit pump measures both archive seam correction and native linking for every cell before hydrology.");
+
+                    TerrainData data = archiveProbe.terrainData;
+                    float settled = data.GetHeights(probeX, probeZ, 1, 1)[0, 0];
+                    bool solid = data.GetHoles(probeX, probeZ, 1, 1)[0, 0];
+                    Check(settled < beforeCarve && !solid,
+                        "UC guide archive: late water lowers the probe and the opening cuts the expected native quad.");
+                    var reopened = manager.OpenAcceptedTerrainArchive(out var metadata);
+                    Check(reopened != null && metadata.Length == cellCount && metadata.All(cell =>
+                        (cell.gameObject.hideFlags & HideFlags.DontSaveInEditor) == 0 &&
+                        (cell.transform.parent.gameObject.hideFlags & HideFlags.DontSaveInEditor) == 0),
+                        "UC guide archive: the accepted revision owns saveable metadata for every cell.");
+                    var revision = new FileInfo(manifest).Directory;
+                    Check(EditorJsonUtility.ToJson(manager).Contains(revision.Name),
+                        "UC guide archive: Unity serializes the accepted revision identity on its manager.");
+                    using var stream = reopened.OpenCell(0, 0);
+                    var grids = metadata[0].CreateRebuildGridReader()(stream);
+                    Check(grids.Heights[probeZ * samples + probeX] == settled && grids.Applied[probeZ, probeX] == settled,
+                        "UC guide archive: the stored surface and applied baseline match the settled native height exactly.");
+                    Check(grids.Holes[probeZ * data.holesResolution + probeX] == solid && !solid,
+                        "UC guide archive: the stored opening uses the same quad as the native terrain.");
+                    float storedPristine = archiveProbe.transform.position.y + grids.Pristine[probeZ, probeX] * data.size.y;
+                    Check(Mathf.Abs(storedPristine - pristine) < 0.001f,
+                        "UC guide archive: the late surface rewrite preserves the pre-carve graph height within one millimetre.");
+
+                    // UC repair 37: the raster reads settled heights, crosses shared
+                    // cell edges, and treats points outside the archived world as walls.
+                    const int rasterSide = 6;
+                    var raster = new float[rasterSide * rasterSide];
+                    Vector3 origin = archiveProbe.transform.position;
+                    float size = world.GetChunkSize();
+                    Vector2 pitch = Vector2.one * (size * 0.5f);
+                    var first = new Vector2(origin.x, origin.z) - pitch;
+                    long rasterBaseline = memory.ManagedBytes;
+                    await manager.FillArchivedGroundRasterAsync(raster, rasterSide, rasterSide, first, pitch);
+                    Check(memory.ManagedBytes == rasterBaseline,
+                        "UC guide archive raster: all height-grid leases retire after sampling.");
+                    Terrain[] native = root.GetComponentsInChildren<Terrain>(true);
+                    for (int z = 0; z < rasterSide; z++)
+                    for (int x = 0; x < rasterSide; x++)
+                    {
+                        float actual = raster[z * rasterSide + x];
+                        if (x == 0 || z == 0)
+                        {
+                            Check(float.IsPositiveInfinity(actual), "UC guide archive raster: exterior sample is closed at " + x + "," + z);
+                            continue;
+                        }
+                        int cx = Mathf.Min((x - 1) / 2, 1), cz = Mathf.Min((z - 1) / 2, 1);
+                        var ground = native.Single(t => t.name == $"Terrain_{cx}_{cz}");
+                        float u = (x - 1) * 0.5f - cx, v = (z - 1) * 0.5f - cz;
+                        float expected = ground.transform.position.y + ground.terrainData.GetInterpolatedHeight(u, v);
+                        Check(Mathf.Abs(actual - expected) < 0.001f,
+                            $"UC guide archive raster: settled native match at {x},{z}, saved {actual}, native {expected}.");
+                    }
+                }
+                Check(manager.SceneWireframeCount == 0 &&
+                    !manager.GetComponentsInChildren<MeshRenderer>(true).Any(renderer => renderer.name == "WireframePreview"),
                     "UC guide native: committed previews are retired.");
                 Console.WriteLine("UC guide native progressive: coldNativeBytes=" + coldNativeBytes +
                     " firstVisibleGroundMs=" + firstGroundMs + " settleCalls=" + settleCalls + " acceptedAtSettle=" + acceptedAtSettle);
                 Terrain[] terrain = root.GetComponentsInChildren<Terrain>(true);
+                captureThermalWorld?.Invoke(terrain, timer.ElapsedMilliseconds);
                 Check(terrain.Length == cellCount, "UC guide native: all " + cellCount + " native chunks remain present.");
                 for (int z = 0; z < side; z++) for (int x = 0; x < side; x++)
                     Check(manager.TryGetChunkReadiness(new Coord(x, z), out var state) && state.TerrainAccepted && state.AcceptedRun.Equals(run),
@@ -359,6 +563,10 @@ namespace UniverseCreator.Editor.Diagnostics
                     " native=" + memory.NativeBytes + " peak=" + memory.PeakBytes + " limit=" + memory.LimitBytes);
                 Check(memory.NativeBytes > 0 && memory.ManagedBytes > 0 && memory.PeakBytes <= memory.LimitBytes,
                     "UC guide native: retained scene payload and worker scratch share the explicit hard limit.");
+                if (verifySculptedRebuild)
+                    await CheckGuideSculptedRebuild(world, manager, terrain, samples);
+                if (verifyArchiveCapture)
+                    await CheckGuideArchiveSceneReopen(root, world, terrain, archiveSceneFolder, samples, probeX, probeZ);
             }
             catch (Exception error)
             {
@@ -370,6 +578,22 @@ namespace UniverseCreator.Editor.Diagnostics
                 if (manager != null)
                 {
                     manager.CancelAll();
+                    await manager.ArchiveCaptureRetirement;
+                    releaseDetachedProbe?.Invoke();
+                    if (archiveRoot != null && Directory.Exists(archiveRoot))
+                    {
+                        if (publishedArchiveFiles != null)
+                        {
+                            Check(publishedArchiveFiles.All(File.Exists),
+                                "UC guide archive: retiring the manager preserves its published terrain files.");
+                            foreach (string file in publishedArchiveFiles) File.Delete(file);
+                            Directory.Delete(Path.GetDirectoryName(publishedArchiveFiles.Last()));
+                        }
+                        Check(Directory.GetFiles(archiveRoot, "*", SearchOption.AllDirectories).Length == 0,
+                            "UC guide native: archive teardown leaves no unpublished payloads.");
+                        foreach (string directory in Directory.GetDirectories(archiveRoot)) Directory.Delete(directory);
+                        Directory.Delete(archiveRoot);
+                    }
                     // UC repair 30: cancellation is not worker retirement; await real exits before destroying their inputs.
                     var tasks = new List<Task>();
                     var pool = (System.Collections.IEnumerable)typeof(ChunkManager).GetField("pool", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(manager);
@@ -382,13 +606,387 @@ namespace UniverseCreator.Editor.Diagnostics
                     await Task.Yield();
                 }
                 if (root != null) UnityEngine.Object.DestroyImmediate(root);
+                if (archiveSceneFolder != null && AssetDatabase.IsValidFolder(archiveSceneFolder)) AssetDatabase.DeleteAsset(archiveSceneFolder);
                 foreach (Graph graph in graphs) UnityEngine.Object.DestroyImmediate(graph);
                 memory?.ClearRetained();
                 Console.WriteLine("UC guide native retired ownership: " + memory?.DescribeLiveSet());
                 Check(memory == null || memory.ManagedBytes == 0 && memory.NativeBytes == 0,
                     "UC guide native: final worker/cache/native ownership retires completely.");
-                Console.WriteLine(Report(failures.Count == 0)); EditorApplication.Exit(failures.Count == 0 ? 0 : 1);
             }
+        }
+
+        // UC repair 37: report the same worker and native-stage timings for both rebuild paths.
+        private static void ReportGuideGenerationTiming(UniverseCreatorObject world, ChunkManager manager,
+            GenerationRunId run, string label, int accepted, long firstGroundMs, long elapsedMs)
+        {
+            UCGenerationMetrics metrics = world.GenerationScheduler.Metrics;
+            string runKey = run.ToString();
+            var report = metrics.Snapshot().LastOrDefault(record => record.run == runKey);
+            Console.WriteLine($"{label} timing: accepted={accepted} firstGroundMs={firstGroundMs} elapsedMs={elapsedMs} " +
+                $"metrics={(report == null ? "unavailable" : JsonUtility.ToJson(report))}");
+            foreach (var stage in (ChunkCommitStage[])Enum.GetValues(typeof(ChunkCommitStage)))
+                Console.WriteLine($"{label} stage: {stage} count={manager.CommitMetrics.Count(stage)} maxMs={manager.CommitMetrics.MaximumMilliseconds(stage):F3}");
+            foreach (Generator node in world.graph.nodes)
+                if (metrics.TryGetNode(run, node.id, out var timing))
+                    Console.WriteLine($"{label} node: {node.id} ({node.NodeName}) computes={timing.computes} localHits={timing.localHits} " +
+                        $"retainedHits={timing.retainedHits} inclusiveMs={timing.inclusiveMilliseconds:F3} exclusiveMs={timing.exclusiveMilliseconds:F3}");
+        }
+
+        // UC repair 37: archived cells stop reporting native readiness after retirement; count captures instead.
+        private static async Task MeasureGuideArchiveAsync(UniverseCreatorObject world, ChunkManager manager,
+            System.Diagnostics.Stopwatch timer, int timingCells)
+        {
+            int side = world.chunkCountPerSide, expected = side * side, reported = -1, peakAttached = 0;
+            int radius = world.GetStreamRadius(), centre = (side - 1) / 2;
+            long firstGroundMs = -1, lastCaptureMs = -1;
+            bool sawColdPreview = false;
+            ProductMemoryBudget memory = world.ProductMemory;
+            timer.Restart();
+            if (!world.RebuildChunks()) throw new InvalidOperationException("The Editor rebuild entry point rejected the Green Coast graph.");
+            do
+            {
+                manager.PumpCompleted();
+                if (!string.IsNullOrEmpty(manager.ReadinessDiagnostic)) throw new InvalidOperationException(manager.ReadinessDiagnostic);
+                int saved = manager.CapturedArchiveCellCount;
+                if (!sawColdPreview && saved == 0 && firstGroundMs < 0)
+                    sawColdPreview = manager.SceneWireframeCount > 0;
+                if (firstGroundMs < 0)
+                    for (int z = centre - radius; z <= centre + radius && firstGroundMs < 0; z++)
+                        for (int x = centre - radius; x <= centre + radius; x++)
+                            if (manager.TryGetChunkReadiness(new Coord(x, z), out var state) && state.Visible && !state.DependentsReady)
+                            {
+                                firstGroundMs = timer.ElapsedMilliseconds;
+                                break;
+                            }
+                if (reported != saved)
+                {
+                    reported = saved;
+                    if (saved == expected) lastCaptureMs = timer.ElapsedMilliseconds;
+                    int attached = world.GetComponentsInChildren<Terrain>(true).Count(ground => ground.terrainData != null);
+                    peakAttached = Math.Max(peakAttached, attached);
+                    Console.WriteLine($"UC_GUIDE_ARCHIVE_PROGRESS side={side} saved={saved}/{expected} elapsedMs={timer.ElapsedMilliseconds} " +
+                        $"firstGroundMs={firstGroundMs} attached={attached} native={memory.NativeBytes} peak={memory.PeakBytes}");
+                    if (saved <= 4 || saved % 10 == 0 || saved == expected || saved == timingCells)
+                    {
+                        var registry = RiverChannelRegistry.MeasurePublicationMemory(world.GenerationScheduler.CurrentRun.WorldId);
+                        var scatter = manager.MeasureArchiveScatterMemory();
+                        Console.WriteLine($"UC_GUIDE_ARCHIVE_OWNERS side={side} saved={saved} registryCells={registry.Cells} " +
+                            $"ground={registry.GroundBytes} channelProducts={registry.ChannelProducts} channels={registry.ChannelBytes} " +
+                            $"scatter={scatter.ScatterBytes} detachedScatter={scatter.DetachedScatterBytes} " +
+                            $"managed={memory.ManagedBytes} pinned={memory.PinnedBytes} limit={memory.LimitBytes}");
+                    }
+                    if (saved > 0 && saved < expected && (saved == timingCells || saved % 100 == 0))
+                        ReportGuideGenerationTiming(world, manager, world.GenerationScheduler.CurrentRun,
+                            $"UC guide archive {side}km", saved, firstGroundMs, timer.ElapsedMilliseconds);
+                }
+                if (timingCells > 0 && saved >= timingCells) break;
+                if (timer.Elapsed.TotalHours >= 16) throw new TimeoutException("Large Green Coast rebuild exceeded 16 hours.");
+                await Task.Delay(10);
+            }
+            while (manager.IsRebuildingAll || manager.HasWork);
+
+            Check(sawColdPreview && firstGroundMs >= 0, "UC guide archive: wireframe and the first finished native terrain appear before settlement.");
+            Check(memory.PeakBytes <= memory.LimitBytes, "UC guide archive: measured payload stays inside the explicit budget.");
+            var archive = manager.OpenAcceptedTerrainArchive(out var states);
+            if (timingCells > 0)
+            {
+                Check(reported >= timingCells && archive == null, "UC guide archive: the production option captures the smoke cells without publishing an incomplete world.");
+                return;
+            }
+
+            var native = world.GetComponentsInChildren<Terrain>(true).Where(ground => ground.terrainData != null).ToArray();
+            int windowSide = 2 * radius + 1;
+            Check(native.Length == windowSide * windowSide && native.All(ground => ground.terrainData.heightmapResolution == world.resolution),
+                "UC guide archive: the complete rebuild retains only the configured full-detail native window.");
+            Check(archive != null && archive.GridSide == side && states.Length == expected && reported == expected && manager.SettledArchiveBytes > 0,
+                "UC guide archive: the full world publishes every cell after settlement.");
+            if (archive != null)
+            {
+                int sampleCount = world.GetChunkResolution();
+                using var stream = archive.OpenCell(side - 1, side - 1);
+                var grids = states[expected - 1].CreateRebuildGridReader()(stream);
+                Check(grids.Heights.Length == sampleCount * sampleCount && grids.Pristine.GetLength(0) == sampleCount,
+                    "UC guide archive: a retired outer cell retains full native and pristine detail on disk.");
+            }
+            ReportGuideGenerationTiming(world, manager, world.GenerationScheduler.CurrentRun,
+                $"UC guide archive {side}km", reported, firstGroundMs, timer.ElapsedMilliseconds);
+            Console.WriteLine($"UC_GUIDE_ARCHIVE_FINAL side={side} elapsedMs={timer.ElapsedMilliseconds} firstGroundMs={firstGroundMs} lastCaptureMs={lastCaptureMs} " +
+                $"saved={reported} bytes={manager.SettledArchiveBytes} attached={native.Length} peakAttachedAtCapture={peakAttached} " +
+                $"native={memory.NativeBytes} peak={memory.PeakBytes} limit={memory.LimitBytes}");
+        }
+
+        // UC repair 37: retire a captured cell through both the cut and its withdrawal.
+        private static Action QueueGuideDetachedCarveCheck(GameObject root, UniverseCreatorObject world,
+            ChunkManager manager, int samples, out Action verifyRestored)
+        {
+            Terrain terrain = null, west = null;
+            TerrainCollider collider = null;
+            ReadProfileCarver carver = null;
+            Vector2 probe = default, edge = default;
+            float nativeHeight = 0f, nativeEdge = 0f, pristine = 0f, heightTolerance = 0f;
+            float[,,] paint = null;
+            var height = new float[1];
+
+            Task Read(Vector2 point, bool raw = false) => manager.FillArchivedWaterGroundAsync(height, 1, 1,
+                point, Vector2.right, Vector2.up, pristine: raw);
+
+            void Release()
+            {
+                if (carver != null) WaterCarveRegistry.Unregister(carver);
+                carver = null;
+            }
+
+            manager.EnqueueAfterSettle(() =>
+            {
+                var cells = root.GetComponentsInChildren<Terrain>();
+                terrain = cells.Single(ground => ground.name == "Terrain_1_1");
+                west = cells.Single(ground => ground.name == "Terrain_0_1");
+                collider = terrain.GetComponent<TerrainCollider>();
+                TerrainData data = terrain.terrainData;
+                int x = samples / 2, z = samples / 2;
+                Vector3 origin = terrain.transform.position;
+                float spacing = data.size.x / (samples - 1);
+                var point = origin + new Vector3(x * spacing, 0f, z * spacing);
+                probe = new Vector2(point.x, point.z);
+                edge = new Vector2(origin.x, point.z);
+                nativeHeight = origin.y + data.GetHeight(x, z);
+                nativeEdge = west.transform.position.y + west.terrainData.GetHeight(samples - 1, z);
+                heightTolerance = data.size.y / 32766f + 0.001f;
+                paint = data.GetAlphamaps(data.alphamapWidth / 2, data.alphamapHeight / 2, 1, 1);
+                var layer = new WaterCarveLayer
+                {
+                    surfaceY = origin.y + (nativeHeight - origin.y) * 0.5f,
+                    maxDepthMetres = 5f, shoreRunMetres = 3f * spacing,
+                    ruggednessMetres = 0f, basinIrregularity = 0f, bevelMetres = 0f, corridorMetres = 0f
+                };
+                Vector3 east = Vector3.right * (4f * spacing), north = Vector3.forward * (4f * spacing);
+                layer.ringPoints.AddRange(new[] { point - east - north, point - east + north,
+                    point + east + north, point + east - north });
+                layer.RecomputeBounds();
+                long nativeBytes = world.ProductMemory.NativeBytes;
+                bool retired = manager.TryRetireCapturedTerrain(new Coord(1, 1));
+                Check(retired && world.ProductMemory.NativeBytes < nativeBytes && data == null &&
+                    terrain.terrainData == null && collider != null && !collider.enabled && collider.terrainData == null,
+                    "UC guide archive: retirement destroys native terrain, clears collision and releases tracked native bytes.");
+                Check(west.rightNeighbor == null, "UC guide archive: the attached neighbour unlinks from retired terrain.");
+                manager.StartArchiveWaterStep(async () =>
+                {
+                    await Read(probe, raw: true);
+                    pristine = height[0];
+                    await Read(probe);
+                    Check(Mathf.Abs(height[0] - nativeHeight) < 0.001f,
+                        "UC guide archive: detached ground starts at the captured native height.");
+                });
+                carver = new ReadProfileCarver { CarveWorld = world, CarveLayer = layer };
+            });
+            manager.EnqueueAfterSettle(() =>
+            {
+                WaterCarveRegistry.Register(carver);
+                manager.ReapplySettledCarves();
+            });
+            manager.EnqueueAfterSettle(() => manager.StartArchiveWaterStep(async () =>
+            {
+                await Read(probe);
+                Check(terrain.terrainData == null && height[0] < nativeHeight - 1f,
+                    "UC guide archive: a late basin persists its cut while the target terrain is detached.");
+                await Read(probe, raw: true);
+                Check(height[0] == pristine, "UC guide archive: the detached re-cut preserves the pristine lattice.");
+                await Read(edge);
+                Check(Mathf.Abs(height[0] - nativeEdge) < 0.001f,
+                    "UC guide archive: the detached cell keeps its native neighbour's seam height.");
+                WaterCarveRegistry.Unregister(carver);
+                carver = null;
+            }));
+            manager.EnqueueAfterSettle(manager.ReapplySettledCarves);
+            manager.EnqueueAfterSettle(() => manager.StartArchiveWaterStep(async () =>
+            {
+                try
+                {
+                    await Read(probe);
+                    Check(Mathf.Abs(height[0] - nativeHeight) <= heightTolerance,
+                        "UC guide archive: withdrawing the basin recovers the captured ground within native height precision.");
+                    await Read(edge);
+                    Check(Mathf.Abs(height[0] - nativeEdge) < 0.001f,
+                        "UC guide archive: recovering detached ground preserves the shared edge.");
+                }
+                finally { Release(); }
+            }));
+            verifyRestored = () =>
+            {
+                if (paint == null || terrain == null) return;
+                TerrainData restored = terrain.terrainData;
+                Check(restored != null && collider != null && collider.enabled && collider.terrainData == restored &&
+                    west.rightNeighbor == terrain && terrain.leftNeighbor == west,
+                    "UC guide archive: the accepted archive restores collision and links both sides of the seam.");
+                if (restored == null) return;
+                Check(Mathf.Abs(terrain.transform.position.y + restored.GetHeight(samples / 2, samples / 2) - nativeHeight) <= heightTolerance,
+                    "UC guide archive: native restoration preserves the recovered ground.");
+                var weights = restored.GetAlphamaps(restored.alphamapWidth / 2, restored.alphamapHeight / 2, 1, 1);
+                Check(paint.Cast<float>().SequenceEqual(weights.Cast<float>()),
+                    "UC guide archive: native restoration preserves the retired cell's surface weights.");
+            };
+            return Release;
+        }
+
+        // UC repair 37: persist the accepted revision and load it through the ordinary scene-open driver.
+        private static async Task CheckGuideArchiveSceneReopen(GameObject root, UniverseCreatorObject world, Terrain[] terrain,
+            string folder, int samples, int probeX, int probeZ)
+        {
+            var original = root.scene;
+            var active = SceneManager.GetActiveScene();
+            var graph = world.graph;
+            var graphAsset = UnityEngine.Object.Instantiate(graph);
+            AssetDatabase.CreateAsset(graphAsset, folder + "/Graph.asset");
+            var data = terrain.Select(ground => ground.terrainData).ToArray();
+            var colliders = terrain.Select(ground => ground.GetComponent<TerrainCollider>()).ToArray();
+            var probe = terrain.Single(ground => ground.name == "Terrain_0_0").terrainData;
+            float height = probe.GetHeights(probeX, probeZ, 1, 1)[0, 0];
+            var paint = probe.GetAlphamaps(probe.alphamapWidth / 2, probe.alphamapHeight / 2, 1, 1);
+            var layers = probe.terrainLayers;
+            Check(layers.Length > 1 && layers[0] == world.terrainLayers[0] && layers.Skip(1).Any(layer =>
+                layer != null && layer.name.StartsWith("UC_Described_Layer_", StringComparison.Ordinal)),
+                "UC guide archive reopen: the original surface includes an authored layer and generated descriptors.");
+            string path = folder + "/World.unity";
+            Scene scene = default;
+            try
+            {
+                // UC repair 37: batch starts with an untitled scene that must have a file before opening an additive fixture.
+                if (string.IsNullOrEmpty(original.path) && !EditorSceneManager.SaveScene(original, folder + "/Startup.unity"))
+                    throw new IOException("Could not save the startup scene for the additive terrain archive fixture.");
+                scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
+                try
+                {
+                    SceneManager.MoveGameObjectToScene(root, scene);
+                    root.hideFlags = HideFlags.None;
+                    world.graph = graphAsset;
+                    for (int i = 0; i < terrain.Length; i++)
+                    {
+                        terrain[i].terrainData = null;
+                        colliders[i].terrainData = null;
+                    }
+                    if (!EditorSceneManager.SaveScene(scene, path)) throw new IOException("Could not save the terrain archive fixture scene.");
+                }
+                finally
+                {
+                    for (int i = 0; i < terrain.Length; i++)
+                    {
+                        terrain[i].terrainData = data[i];
+                        colliders[i].terrainData = data[i];
+                    }
+                    world.graph = graph;
+                    root.hideFlags = HideFlags.DontSave;
+                    if (root.scene == scene) SceneManager.MoveGameObjectToScene(root, original);
+                }
+                EditorSceneManager.CloseScene(scene, true);
+                scene = EditorSceneManager.OpenScene(path, OpenSceneMode.Additive);
+                var reopenedWorld = scene.GetRootGameObjects().Single().GetComponent<UniverseCreatorObject>();
+                var reopenedManager = reopenedWorld.Chunks;
+                // UC repair 37: a new scheduler already owns revision 1 before any graph generation runs.
+                var initialRun = reopenedWorld.GenerationScheduler.CurrentRun;
+                Check(reopenedWorld.graph == graphAsset && reopenedManager.HasWork && !reopenedManager.IsGenerating && initialRun.Revision == 1,
+                    "UC guide archive reopen: opening the scene wakes the Editor restore pump without starting a graph generation.");
+                var restoreTime = System.Diagnostics.Stopwatch.StartNew();
+                while (reopenedManager.HasWork && restoreTime.Elapsed.TotalSeconds < 60)
+                {
+                    reopenedManager.PumpCompleted();
+                    await Task.Yield();
+                }
+                Check(!reopenedManager.HasWork && reopenedWorld.GenerationScheduler.CurrentRun.Equals(initialRun) &&
+                    string.IsNullOrEmpty(reopenedManager.TerrainResidencyDiagnostic),
+                    "UC guide archive reopen: all reads retire without a graph run. " + reopenedManager.TerrainResidencyDiagnostic);
+                var restored = reopenedWorld.GetComponentsInChildren<Terrain>(true);
+                Check(restored.Length == terrain.Length && restored.All(ground => ground.terrainData != null &&
+                    ground.gameObject.activeInHierarchy && ground.drawHeightmap && ground.terrainData.heightmapResolution == samples &&
+                    ground.GetComponent<TerrainCollider>().terrainData == ground.terrainData) && GuideNativeSeamsMatch(restored, samples),
+                    "UC guide archive reopen: all native terrains, colliders and linked seams restore at the saved resolution.");
+                var restoredProbe = restored.Single(ground => ground.name == "Terrain_0_0").terrainData;
+                if (restoredProbe == null) return;
+                var restoredPaint = restoredProbe.GetAlphamaps(restoredProbe.alphamapWidth / 2, restoredProbe.alphamapHeight / 2, 1, 1);
+                Check(restoredProbe.GetHeights(probeX, probeZ, 1, 1)[0, 0] == height && !restoredProbe.GetHoles(probeX, probeZ, 1, 1)[0, 0] &&
+                    restoredPaint.Cast<float>().Zip(paint.Cast<float>(), (a, b) => Mathf.Abs(a - b)).All(delta => delta < 0.005f) &&
+                    restoredPaint.Length == paint.Length,
+                    "UC guide archive reopen: the settled carve, hole and painted weights survive the scene round trip.");
+                var restoredLayers = restoredProbe.terrainLayers;
+                Check(restoredLayers.Length == layers.Length && restoredLayers[0] == layers[0] &&
+                    restoredLayers.Zip(layers, (a, b) => a != null && b != null && a.name == b.name && a.tileSize == b.tileSize &&
+                        a.diffuseTexture == b.diffuseTexture).All(matches => matches),
+                    "UC guide archive reopen: authored layer identity and generated texture assignments survive the scene round trip.");
+            }
+            finally
+            {
+                if (scene.IsValid() && scene.isLoaded) EditorSceneManager.CloseScene(scene, true);
+                if (active.IsValid() && active.isLoaded) SceneManager.SetActiveScene(active);
+            }
+        }
+
+        // UC repair 37: a second real graph rebuild must preserve native edits and weld accepted neighbours again.
+        private static async Task CheckGuideSculptedRebuild(UniverseCreatorObject world, ChunkManager manager, Terrain[] terrain, int samples)
+        {
+            Check(GuideNativeSeamsMatch(terrain, samples), "UC guide native: cold rebuild links and welds all four adjacent edges.");
+            Terrain sculpted = terrain[0];
+            TerrainData previousData = sculpted.terrainData;
+            int centre = samples / 2;
+            float original = previousData.GetHeights(centre, centre, 1, 1)[0, 0];
+            float edited = original < 0.5f ? original + 0.04f : original - 0.04f;
+            previousData.SetHeights(centre, centre, new float[,] { { edited } });
+            float expected = previousData.GetHeights(centre, centre, 1, 1)[0, 0];
+            Check(manager.CaptureManualEdits() > 0, "UC guide native: a native brush edit is saved before regeneration.");
+
+            GenerationRunId previousRun = world.GenerationScheduler.CurrentRun;
+            manager.RebuildAll();
+            GenerationRunId rebuilt = world.GenerationScheduler.CurrentRun;
+            Check(rebuilt.IsAssigned && !rebuilt.Equals(previousRun) && sculpted.terrainData == previousData,
+                "UC guide native: a new run retains the sculpted surface until a replacement can commit.");
+            int callbacks = 0;
+            manager.RunAfterSettle(() => callbacks++);
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            while (manager.IsRebuildingAll || manager.HasWork)
+            {
+                manager.PumpCompleted();
+                if (!string.IsNullOrEmpty(manager.ReadinessDiagnostic)) throw new InvalidOperationException(manager.ReadinessDiagnostic);
+                if (timer.Elapsed.TotalMinutes >= 2) throw new TimeoutException("Sculpted Green Coast rebuild exceeded two minutes.");
+                await Task.Delay(10);
+            }
+
+            Check(callbacks == 1 && Enumerable.Range(0, 4).All(cell =>
+                    manager.TryGetChunkReadiness(new Coord(cell % 2, cell / 2), out var state) &&
+                    state.TerrainAccepted && state.Visible && state.AcceptedRun.Equals(rebuilt)),
+                "UC guide native: all sculpted-rebuild cells accept and draw in the new run and settlement fires once.");
+            Check(sculpted.terrainData != null && Mathf.Abs(sculpted.terrainData.GetHeights(centre, centre, 1, 1)[0, 0] - expected) <= 4e-5f,
+                "UC guide native: the rebuilt terrain retains the brush delta within native height quantization.");
+            Check(GuideNativeSeamsMatch(terrain, samples), "UC guide native: sculpted rebuild links and welds all four adjacent edges.");
+        }
+
+        private static bool GuideNativeSeamsMatch(Terrain[] terrain, int samples)
+        {
+            int edges = 0;
+            foreach (Terrain ground in terrain)
+            {
+                TerrainData data = ground.terrainData;
+                Terrain right = ground.rightNeighbor;
+                Terrain top = ground.topNeighbor;
+                if (data == null || data.heightmapResolution != samples) return false;
+                if (right != null)
+                {
+                    if (right.leftNeighbor != ground || right.terrainData == null || right.terrainData.heightmapResolution != samples) return false;
+                    if (!GuideNativeEdgeMatches(data.GetHeights(samples - 1, 0, 1, samples), right.terrainData.GetHeights(0, 0, 1, samples))) return false;
+                    edges++;
+                }
+                if (top != null)
+                {
+                    if (top.bottomNeighbor != ground || top.terrainData == null || top.terrainData.heightmapResolution != samples) return false;
+                    if (!GuideNativeEdgeMatches(data.GetHeights(0, samples - 1, samples, 1), top.terrainData.GetHeights(0, 0, samples, 1))) return false;
+                    edges++;
+                }
+            }
+            return edges == 4;
+        }
+
+        private static bool GuideNativeEdgeMatches(float[,] first, float[,] second)
+        {
+            for (int z = 0; z < first.GetLength(0); z++) for (int x = 0; x < first.GetLength(1); x++)
+                if (Mathf.Abs(first[z, x] - second[z, x]) > 2e-5f) return false;
+            return true;
         }
 
         /// <summary>Measures native terrain-only allocations for 11, 20 and 30 km world settings with 1 km cells.</summary>

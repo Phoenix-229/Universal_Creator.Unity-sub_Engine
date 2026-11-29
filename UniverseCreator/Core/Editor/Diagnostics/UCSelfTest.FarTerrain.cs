@@ -38,8 +38,8 @@ namespace UniverseCreator.Editor.Diagnostics
                 { alpha[z, x, 0] = (x & 1) == 0 && (z & 1) == 0 ? 1 : 0; alpha[z, x, 1] = 1 - alpha[z, x, 0]; }
                 original.SetAlphamaps(0, 0, alpha); terrain.terrainData = original;
                 float[,] expectedHeights = original.GetHeights(0, 0, 33, 33);
-                var capture = typeof(UCTerrainDormantState).GetMethod("Capture", BindingFlags.Static | BindingFlags.NonPublic);
-                var payload = (UCTerrainDormantState)capture.Invoke(null, new object[] { terrain }); terrain.terrainData = null;
+                // UC repair 37: select native retirement directly now that archive capture has its own overload.
+                var payload = UCTerrainDormantState.Capture(terrain); terrain.terrainData = null;
                 Type chunkType = typeof(ChunkManager).GetNestedType("Chunk", BindingFlags.NonPublic);
                 Type viewType = typeof(ChunkManager).GetNestedType("FarTerrainView", BindingFlags.NonPublic);
                 object chunk = Activator.CreateInstance(chunkType, true);

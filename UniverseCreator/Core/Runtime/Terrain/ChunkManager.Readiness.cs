@@ -119,7 +119,7 @@ namespace UniverseCreator.TerrainSystem
                 if (chunk.go != null && (chunk.go.activeSelf != nativeLive || chunk.presentationParked == present || refreshGround))
                 {
                     SetChunkLive(chunk, nativeLive); changed = true;
-                    if (present) HideWireframe(chunk); // UC-T09-03: retire the preview on transition, not on every idle pump.
+                    if (present && !chunk.inFlight) HideWireframe(chunk); // Task 37: keep the preview over old ground during a rebuild.
                 }
             }
             ReportGenerationCompletion(world); // UC repair 35: observe acceptance after this pump restores coherent presentation.
@@ -132,11 +132,24 @@ namespace UniverseCreator.TerrainSystem
             if (!generationCompletionPending || world == null || bakeScheduler == null || !bakeScheduler.IsCurrent(bakeRun) ||
                 IsRebuildingAll || bakeInputFailure != null || !DependenciesSettled(world)) return;
             int owned = 0, resident = 0;
+#if UNITY_EDITOR
+            var published = archiveCapture;
+            int archived = 0;
+#endif
             for (int i = 0; i < pool.Count; i++)
             {
                 var chunk = pool[i];
                 if (!IsLiveCell(world, chunk)) continue;
                 owned++;
+#if UNITY_EDITOR
+                // UC repair 37: a settled disk-backed outer cell is a complete build output.
+                if (published?.SettledBytes > 0 && published.Run.Equals(bakeRun) &&
+                    !published.SceneRevision.RetainsNative(chunk.cell) && published.Cells.ContainsKey(chunk.cell))
+                {
+                    archived++;
+                    continue;
+                }
+#endif
                 if (!chunk.resident && !IsCellInLoadedWindow(world, chunk)) continue;
                 if (!chunk.resident || chunk.go == null || !HasAcceptedTerrain(world, chunk) ||
                     !chunk.publicationRun.Equals(bakeRun) || chunk.inFlight || chunk.presentationPending ||
@@ -147,6 +160,14 @@ namespace UniverseCreator.TerrainSystem
             // An absent dictionary entry must not turn 35 accepted cells into a complete 36-cell edit-mode world.
             if (resident == 0 || owned != (long)world.chunkCountPerSide * world.chunkCountPerSide) return;
             generationCompletionPending = false;
+#if UNITY_EDITOR
+            if (archived > 0)
+            {
+                Debug.Log("[Universe Creator] Generation complete: " + owned + " chunks saved, " + resident +
+                    " native terrain cells resident; terrain, seams and dependent work settled.", world);
+                return;
+            }
+#endif
             string scope = world.ShouldRenderWholeWorld() ? "world" : "resident window";
             Debug.Log("[Universe Creator] Generation complete: " + resident + "/" + resident + " " + scope +
                 " chunks created and accepted successfully; terrain, seams and dependent work settled.", world);
@@ -282,7 +303,7 @@ namespace UniverseCreator.TerrainSystem
                     if (chunk.readinessCollider == null && chunk.go != null) chunk.readinessCollider = chunk.go.GetComponent<TerrainCollider>();
                     if (chunk.readinessCollider != null) chunk.readinessCollider.enabled = world.generateCollider;
                     // UC Scene/Play repair: promoting accepted saved ground changes density, never its sculpt/river heightfield.
-                    if (world.graph != null && !HasAcceptedTerrain(world, chunk) && !chunk.inFlight) QueueGenerate(world, chunk);
+                    if (!HasAcceptedTerrain(world, chunk) && !chunk.inFlight) RequestMissingTerrain(world, chunk);
                     if (changeLod && chunk.terrain != null) ApplyDensity(world, chunk);
                     if (entering || changeLod) RevealAcceptedChunk(world, chunk); // A stationary ready landing never repeats seam/scatter publication every frame.
                 }

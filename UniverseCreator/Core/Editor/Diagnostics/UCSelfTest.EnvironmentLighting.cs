@@ -14,6 +14,194 @@ namespace UniverseCreator.Editor.Diagnostics
 {
     public static partial class UCSelfTest
     {
+        /// <summary>Runs the actual dawn/dusk light driver and preview continuity regression in an isolated batch project.</summary>
+        /// <remarks>No host scene is opened; fixtures restore rendering and retire their bounded native caches. Exits with test status.</remarks>
+        public static void RunHorizonLightingBatch()
+        {
+            checks = 0; failures.Clear();
+            var groups = new (string id, Action run)[] {
+                ("horizon exposure", TestHorizonExposure), ("daylight lunar handover", TestDaylightLunarHandover),
+                ("lunar geometry", TestMoonPosition), ("shared lunar clock", TestMoonAgainstTheClock),
+                ("seasonal solar geography", TestSeasonalLatitudinalLight) };
+            foreach (var group in groups)
+                try { group.run(); } catch (Exception error) { Check(false, group.id + " horizon lighting exception: " + error); }
+            Console.WriteLine(Report(failures.Count == 0)); UnityEditor.EditorApplication.Exit(failures.Count == 0 ? 0 : 1);
+        }
+
+        // UC repair 36: NASA/OpenStax quarter moons occur by day; the actual clock decides their night availability.
+        private static void TestDaylightLunarHandover()
+        {
+            var root = new GameObject("UC daylight lunar handover fixture"); root.SetActive(false);
+            try
+            {
+                var world = root.AddComponent<UniverseCreatorObject>(); world.enabled = false; world.autoRegenerate = false;
+                var weather = root.AddComponent<UCWeatherSystemManager>(); weather.enabled = false;
+                weather.latitudeDeg = weather.longitudeDeg = weather.standardMeridianDeg = 0;
+                weather.cloudCoverage = weather.fogDensity = 0;
+                var lighting = root.AddComponent<UCLightingSystemManager>(); lighting.enabled = false;
+                var camera = root.AddComponent<Camera>(); camera.enabled = false;
+                root.SetActive(true); // UC repair 36: Unity must dispatch OnDestroy to retire generated view/star resources.
+                foreach (float phase in new[] { 0.25f, 0.75f })
+                {
+                    int nearestDay = 80; float nearestDistance = float.MaxValue;
+                    for (int day = 80; day < 111; day++)
+                    {
+                        weather.SetCalendarTime(3000, day, 12);
+                        float distance = Mathf.Abs(weather.ResolveClock().lunarPhase01 - phase);
+                        if (distance < nearestDistance) { nearestDistance = distance; nearestDay = day; }
+                    }
+                    // Pick clear daytime/nighttime intervals away from horizon ambiguity, not fixed moonrise triggers.
+                    foreach (float hour in phase < 0.5f ? new[] { 14f, 20f, 4f } : new[] { 8f, 4f, 20f })
+                    {
+                        weather.SetCalendarTime(3000, nearestDay, hour);
+                        var sample = weather.SampleEnvironmentAt(Vector3.zero);
+                        bool daylight = phase < 0.5f ? hour == 14 : hour == 8;
+                        bool moonAbove = daylight || (phase < 0.5f ? hour == 20 : hour == 4);
+                        Check(sample.Clock.MoonIsUp == moonAbove && sample.Clock.SunIsUp == daylight,
+                            "UC quarter moon shares the day/night sky at its phase-dependent time: " + phase + "/" + hour);
+                        bool admitted = lighting.BeginSampleLighting(camera, sample, out var previous, out _);
+                        Check(admitted, "UC quarter-moon camera is admitted.");
+                        if (!admitted) continue;
+                        try
+                        {
+                            Vector4 disc = Shader.GetGlobalVector("_UCMoonColor");
+                            Check(Mathf.Max(disc.x, Mathf.Max(disc.y, disc.z)) > 0 && disc.w > 0.3f && disc.w < 0.7f,
+                                "UC quarter-moon disc receives its actual phase and radiance; shader horizon controls visibility.");
+                            Transform moon = root.transform.Find("UC Moon Light");
+                            Check(moon != null, "UC handover uses the existing generated moon light.");
+                            if (moon == null) continue;
+                            Light beam = moon.GetComponent<Light>();
+                            Check(daylight || !moonAbove ? beam.intensity == 0 : beam.intensity > 0,
+                                "UC quarter-moon ground beam follows daylight dominance and the actual lunar horizon.");
+                            Check(Vector3.Distance(-moon.forward, SunMoonRig.DirectionToBody(sample.Clock.lunarElevationDeg,
+                                sample.Clock.lunarAzimuthDeg)) < 0.0001f, "UC lunar beam follows the captured geographic bearing.");
+                        }
+                        finally { UCLightingSystemManager.RestoreSampleLighting(previous); }
+                    }
+                }
+            }
+            finally { UnityEngine.Object.DestroyImmediate(root); }
+        }
+
+        // UC repair 36: exact elevation reproduction isolates radiometry from camera configuration and generation.
+        private static void TestHorizonExposure()
+        {
+            var root = new GameObject("UC horizon exposure fixture"); root.SetActive(false);
+            try
+            {
+                var world = root.AddComponent<UniverseCreatorObject>(); world.enabled = false; world.autoRegenerate = false;
+                var weather = root.AddComponent<UCWeatherSystemManager>(); weather.enabled = false;
+                var lighting = root.AddComponent<UCLightingSystemManager>(); lighting.enabled = false;
+                var camera = root.AddComponent<Camera>(); camera.enabled = false;
+                root.SetActive(true); // UC repair 36: disabled drivers stay inert while their native cleanup lifecycle is enabled.
+                var normals = new[] { Vector3.up }; var ambient = new Color[1];
+                float[] elevations = { -10, -8, -6, -4, -2, 0, 2 };
+                bool legacyClipped = false;
+                foreach (float cover in new[] { 0f, 1f })
+                {
+                    weather.cloudCoverage = cover; weather.fogDensity = 0;
+                    WeatherState skyWeather = weather.SampleEnvironmentAt(Vector3.zero).Weather;
+                    for (int reverse = 0; reverse < 2; reverse++)
+                        for (int index = 0; index < elevations.Length; index++)
+                        {
+                            float elevation = elevations[reverse == 0 ? index : elevations.Length - 1 - index];
+                            var sample = HorizonSample(skyWeather, elevation, reverse == 0 ? 90 : 270);
+                            // UC repair 36: the old direct-only stop is an explicit Manual control on the same retained sky.
+                            lighting.settings.exposureMode = ExposureMode.Manual;
+                            lighting.settings.manualExposureEv = AtmosphereState.From(sample.Weather, sample.Clock,
+                                new Color(0.20f, 0.20f, 0.18f), lighting.settings.turbidity - LightingConstants.TurbidityDefault,
+                                lighting.settings.nightFloorLux).exposureEv;
+                            lighting.ResetEnvironmentLighting();
+                            bool legacyAdmitted = lighting.BeginSampleLighting(camera, sample, out var legacyState, out float legacyExposure);
+                            Check(legacyAdmitted, "UC direct-only exposure reproduction admitted.");
+                            if (legacyAdmitted)
+                                try
+                                {
+                                    RenderSettings.ambientProbe.Evaluate(normals, ambient);
+                                    Color legacyGround = ambient[0] * new Color(0.4f, 0.25f, 0.12f);
+                                    legacyClipped |= legacyGround.maxColorComponent >= 1;
+                                    CheckClose(legacyExposure, ExposureModel.ExposureMultiplier(lighting.settings.manualExposureEv),
+                                        "UC horizon Manual EV remains authoritative.");
+                                    Console.WriteLine("UC_HORIZON_LEGACY elevation=" + elevation + " reverse=" + reverse + " cloud=" + cover +
+                                        " exposure=" + legacyExposure + " ambientGround=" + legacyGround.ToString("F6"));
+                                }
+                                finally { UCLightingSystemManager.RestoreSampleLighting(legacyState); }
+                            lighting.settings.exposureMode = ExposureMode.Physical;
+                            lighting.ResetEnvironmentLighting();
+                            bool admitted = lighting.BeginSampleLighting(camera, sample, out var previous, out float exposure);
+                            Check(admitted, "UC horizon camera admitted: " + elevation + "/" + reverse + "/" + cover);
+                            if (!admitted) continue;
+                            try
+                            {
+                                RenderSettings.ambientProbe.Evaluate(normals, ambient);
+                                Color sunlight = UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity ? lighting.sun.color.linear : lighting.sun.color;
+                                Color ground = (ambient[0] + sunlight * lighting.sun.intensity * Mathf.Max(0, Mathf.Sin(elevation * Mathf.Deg2Rad))) *
+                                    new Color(0.4f, 0.25f, 0.12f);
+                                float peak = ground.maxColorComponent;
+                                Console.WriteLine("UC_HORIZON elevation=" + elevation + " reverse=" + reverse + " cloud=" + cover +
+                                    " exposure=" + exposure + " stars=" + Shader.GetGlobalVector("_UCStarParams").x +
+                                    " ground=" + ground.ToString("F6"));
+                                Check(IsFinite(peak) && peak > 0.00001f && peak < 1,
+                                    "UC horizon ground stays visible below display clipping: " + elevation + "/" + reverse + "/" + cover);
+                                float stars = Shader.GetGlobalVector("_UCStarParams").x;
+                                Check(IsFinite(stars) && stars >= 0 && (elevation < 0 || stars == 0),
+                                    "UC horizon star recipient excludes the visible daytime disc: " + elevation + "/" + reverse + "/" + cover);
+                                Check(Vector3.Distance(-lighting.sun.transform.forward,
+                                    SunMoonRig.DirectionToBody(elevation, sample.Clock.azimuthDeg)) < 0.0001f,
+                                    "UC horizon sun beam matches captured geometry.");
+                                CheckDisplayedExposure(lighting, sample, exposure);
+                            }
+                            finally { UCLightingSystemManager.RestoreSampleLighting(previous); }
+                        }
+                }
+                Check(legacyClipped, "UC direct-only horizon exposure reproduces brown ambient clipping before the repaired meter.");
+                // Sample the strip either side of geometric sunrise: tiny time changes must not change its sky hue abruptly.
+                var clock = UCWeatherSystemManager.DefaultClock();
+                float rise = clock.SunriseHour;
+                var before = UniverseCreator.Editor.Windows.LightingDayCycleWindow.SampleAt(clock, rise - 0.0001f, 2.2f);
+                var after = UniverseCreator.Editor.Windows.LightingDayCycleWindow.SampleAt(clock, rise + 0.0001f, 2.2f);
+                Check(Vector4.Distance(before.skyColor, after.skyColor) < 0.01f,
+                    "UC horizon preview sky colour is continuous across sunrise.");
+            }
+            finally { UnityEngine.Object.DestroyImmediate(root); }
+        }
+
+        // UC repair 36: reconstruct incident lux independently from the actual published probe/lights, not the meter helper.
+        private static void CheckDisplayedExposure(UCLightingSystemManager lighting, in EnvironmentSampleProduct sample, float exposure)
+        {
+            var directions = new[] { Vector3.up }; var ambient = new Color[1];
+            RenderSettings.ambientProbe.Evaluate(directions, ambient);
+            Color radiance = ambient[0];
+            // UC repair 36: observe the existing private moon owner's child, as the lunar fixture does.
+            Transform moon = lighting.transform.Find("UC Moon Light");
+            foreach (Light beam in new[] { lighting.sun, moon != null ? moon.GetComponent<Light>() : null })
+                if (beam != null && beam.enabled)
+                {
+                    Color spectrum = GraphicsSettingsLightColor(beam);
+                    radiance += spectrum * (beam.intensity * Mathf.Max(0, -beam.transform.forward.y));
+                }
+            float incidentLux = Mathf.PI * (0.2126f * radiance.r + 0.7152f * radiance.g + 0.0722f * radiance.b) / exposure;
+            // Task 37: below the 0.05-lux meter anchor the actual scene is intentionally underexposed.
+            incidentLux = Mathf.Max(incidentLux, Mathf.Max(0.05f, lighting.settings.nightFloorLux));
+            float expected = ExposureModel.ExposureMultiplier(ExposureModel.Ev100FromLux(incidentLux) + Mathf.Clamp(sample.ExposureBiasEv, -16, 16));
+            Check(Mathf.Abs(exposure - expected) <= Mathf.Max(1e-7f, expected * 0.001f),
+                "UC displayed diffuse sky and horizontal beams share the metered exposure stop.");
+        }
+
+        private static Color GraphicsSettingsLightColor(Light beam) =>
+            UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity ? beam.color.linear : beam.color;
+
+        // Controlled geometry uses the immutable clock constructor, retaining lunar/calendar fields; not an astronomy replacement.
+        private static EnvironmentSampleProduct HorizonSample(in WeatherState weather, float elevation, float azimuth)
+        {
+            ClockState c = UCWeatherSystemManager.DefaultClock();
+            var clock = new ClockState(c.year, c.dayOfYear, c.secondsOfDay, c.localHour, c.latitudeDeg, c.longitudeDeg,
+                elevation, azimuth, c.declinationDeg, c.hourAngleDeg, c.solarNoonHour, c.dayLengthHours, c.equationOfTimeMin,
+                c.lunarPhase01, c.lunarElevationDeg, c.lunarAzimuthDeg, c.lunarDeclinationDeg, c.lunarIlluminatedFraction,
+                c.season01, c.solarConstantWm2, ClockMath.AirMass(elevation));
+            return new EnvironmentSampleProduct(Guid.Empty, Vector3.zero, 0, 0, 0, weather, clock, 0, 0, 0, 0);
+        }
+
         // UC Scene/Play: exercise the production cache with a deterministic real-time input, without sleeping or another clock.
         private static void TestContinuousSkyLighting()
         {
@@ -268,7 +456,7 @@ namespace UniverseCreator.Editor.Diagnostics
                     {
                         weather.SetCalendarTime(4, day, hour);
                         var sample = weather.SampleEnvironmentAt(camera.transform.position);
-                        var atmosphere = lighting.AtmosphereForSample(sample, out float targetEv);
+                        var atmosphere = lighting.AtmosphereForSample(sample, out _);
                         bool admitted = weather.BeginEnvironmentView(camera);
                         Check(admitted, "UC-T08-07 sibling lighting/weather owners admit the same camera at day/hour " + day + "/" + hour);
                         if (!admitted) continue;
@@ -282,7 +470,7 @@ namespace UniverseCreator.Editor.Diagnostics
                             Check(Mathf.Abs(actual - expected) <= Mathf.Max(1e-6f, expected * 0.003f),
                                 "UC actual directional-light publication preserves horizontal metered lux without double colour/incidence attenuation.");
                         }
-                        CheckClose(exposure, ExposureModel.ExposureMultiplier(targetEv), "UC-T08-07 camera lighting uses the captured exposure stop.");
+                        CheckDisplayedExposure(lighting, sample, exposure); // UC repair 36: the provisional atmosphere EV excludes retained displayed SH.
                         var expectedFog = lighting.SkyRadianceForSample(camera.transform.forward, atmosphere, sample) * exposure;
                         Check(Vector4.Distance(RenderSettings.fogColor, expectedFog) < 0.001f &&
                             Vector3.Distance(-lighting.sun.transform.forward, atmosphere.sunDir) < 0.0001f,

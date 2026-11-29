@@ -35,6 +35,7 @@ namespace UniverseCreator.Nodes
         }
         private readonly Dictionary<string, object> products = new Dictionary<string, object>();
         private readonly Dictionary<string, ProductEntry> productFlights = new Dictionary<string, ProductEntry>();
+        private readonly Dictionary<string, LakeDistributionReport> lakeReports = new Dictionary<string, LakeDistributionReport>();
         private readonly StopToken lifetimeStop;
         private long nextIdentity, solveCount, waitTicks, retainedBytes, peakRetainedBytes;
         private int waitingRequesters;
@@ -55,10 +56,35 @@ namespace UniverseCreator.Nodes
             lifetimeStop.RequestStop();
             lock (gate)
             {
-                map.Clear(); products.Clear(); identities.Clear(); retainedBytes = 0;
+                map.Clear(); products.Clear(); lakeReports.Clear(); identities.Clear(); retainedBytes = 0;
                 foreach (ProductMemoryBudget.Lease pin in memoryPins.Values) pin.Dispose();
                 memoryPins.Clear();
             }
+        }
+
+        // Task 37: a graph lake solve covers the whole world. Hold one copy per node in
+        // the revision owner so the settlement callback never needs to retain chunk tiles.
+        internal void RetainLakeReports(Dictionary<string, LakeDistributionReport> reports)
+        {
+            if (reports.Count == 0) return;
+            lock (gate)
+            {
+                if (lifetimeStop.StopRequested) return;
+                foreach (var pair in reports)
+                {
+                    if (lakeReports.ContainsKey(pair.Key)) continue;
+                    string key = "scene-lake-report|" + pair.Key;
+                    if (memory != null)
+                        memoryPins.Add(key, memory.Acquire(pair.Value, ProductMemoryFootprint.Estimate(pair.Value), 0, key));
+                    lakeReports.Add(pair.Key, pair.Value);
+                }
+            }
+        }
+
+        internal LakeDistributionReport LakeReport(string nodeId)
+        {
+            lock (gate)
+                return !lifetimeStop.StopRequested && lakeReports.TryGetValue(nodeId + ":lakes", out var report) ? report : null;
         }
 
         /// <summary>Number of actually executed solve factories, including failed attempts.</summary>

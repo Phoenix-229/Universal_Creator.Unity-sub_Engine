@@ -44,6 +44,17 @@ namespace UniverseCreator.Nodes
                 if (dependencies == null) dependencies = new List<Lease>();
                 dependencies.Add(dependency);
             }
+
+            // Task 37: report shared publication charges once, while the owning registry holds its lock.
+            internal long CountDependencyBytes(HashSet<Entry> seen)
+            {
+                long bytes = 0;
+                if (dependencies != null)
+                    foreach (Lease dependency in dependencies)
+                        if (seen.Add(dependency.Entry)) bytes += dependency.Entry.Managed + dependency.Entry.Native;
+                return bytes;
+            }
+
             /// <summary>Releases this pin and its transferred shared-product pins exactly once; retained payloads become eligible for eviction.</summary>
             public void Dispose()
             {

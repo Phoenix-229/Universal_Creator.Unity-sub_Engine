@@ -13,6 +13,7 @@ namespace UniverseCreator.Editor.Diagnostics
     {
         private static void TestDirectedRiverOutlets()
         {
+            TestGroundRiverRouting();
             WorldDrainage wd = HierarchyTestWorld(2000, out bool[] wet);
             var options = RiverNetworkOptions.Default();
             options.minDrainageAreaM2 = 1; options.slopeAreaThreshold = 0; options.slopeExponent = 0; options.minReachCells = 3;
@@ -70,6 +71,47 @@ namespace UniverseCreator.Editor.Diagnostics
             TestUnresolvedRiverOutlets();
             TestOutletFootprintIdentity();
             TestOutletProductionPublication();
+        }
+
+        // Task 37: a priority-flood shortcut descends on paper while climbing the actual bank.
+        private static void TestGroundRiverRouting()
+        {
+            const int width = 9, height = 3, lake = 9, ocean = 17;
+            float[] ground = {
+                .9f, .9f, .7f, .9f, .95f, .9f, .7f, .9f, .9f,
+                .2f, .3f, .4f, .5f, .95f, .5f, .4f, .3f, .1f,
+                .9f, .9f, .9f, .9f, .95f, .9f, .9f, .9f, .9f
+            };
+            var filled = (float[])ground.Clone();
+            filled[11] = filled[15] = .8f;
+            var original = new int[ground.Length];
+            for (int i = 0; i < original.Length; i++) original[i] = -1;
+            original[11] = original[15] = 1;
+            var water = new bool[ground.Length];
+            water[lake] = water[ocean] = true;
+            int[] routed = Hydrology.RiverFlowDirection(ground, filled, original, water, width, height, 1, 1, null);
+            Check(Hydrology.DownstreamCell(original, 11, width, height) == 2 && ground[2] > ground[11] &&
+                Hydrology.DownstreamCell(routed, 11, width, height) == 10 &&
+                Hydrology.DownstreamCell(routed, 10, width, height) == lake && routed[lake] == original[lake],
+                "Task 37 river routing rejects an uphill shortcut and follows the valley into a lake.");
+            Check(Hydrology.DownstreamCell(original, 15, width, height) == 6 && ground[6] > ground[15] &&
+                Hydrology.DownstreamCell(routed, 15, width, height) == 16 &&
+                Hydrology.DownstreamCell(routed, 16, width, height) == ocean && routed[ocean] == original[ocean],
+                "Task 37 river routing rejects an uphill shortcut and follows the valley into the ocean.");
+
+            float[] slope = { .95f, .67f, .66f, .95f, .9f, .95f, .95f, .95f, .95f };
+            var dry = new bool[slope.Length];
+            // The northward downhill step is steeper than the diagonal, which ends on the valley floor.
+            int[] slopePath = Hydrology.RiverFlowDirection(slope, slope, new int[slope.Length], dry, 3, 3, 1, 2, null);
+            Check(Hydrology.DownstreamCell(slopePath, 4, 3, 3) == 2,
+                "Task 37 automatic channels prefer the lower valley over a steeper hillside step.");
+
+            float[] stationGround = { 0.6f, 0.5f, 0.55f, 0.48f, 0.4f };
+            float[] cut = { 0.23f, 0.02f, 0.1f, 0.02f, 0f };
+            float[] plain = { 0.01f, 0.01f, 0.01f, 0.02f, 0f };
+            Check(RiverNetworkNode.EnforceDownhillTrench(stationGround, cut, plain, new[] { 1, 3, 3, 4, -1 }, null) &&
+                Mathf.Abs(cut[1] - 0.13f) < 1e-6f && cut[2] == 0.1f && Mathf.Abs(cut[3] - 0.1f) < 1e-6f && cut[4] == 0f,
+                "Task 37 coarse bed deepens below upstream stations in order, without excavating the receiving water.");
         }
 
         private static void TestUnresolvedRiverOutlets()

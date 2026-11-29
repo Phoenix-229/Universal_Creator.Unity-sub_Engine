@@ -47,6 +47,33 @@ namespace UniverseCreator.TerrainSystem
         {
             if (mesh == null) return;
 
+            mesh.Clear();
+            mesh.vertices = BuildVertices(heights, chunkSize, maxHeight);
+            mesh.SetIndices(BuildLineIndices(), MeshTopology.Lines, 0);
+
+            // The height range is already known, so building the preview needs no bounds scan.
+            mesh.bounds = new Bounds(new Vector3(chunkSize * 0.5f, maxHeight * 0.5f, chunkSize * 0.5f),
+                                     new Vector3(chunkSize, maxHeight, chunkSize));
+        }
+
+#if UNITY_EDITOR
+        private static readonly int[] SceneLineIndices = BuildLineIndices();
+
+        // Task 37: Scene handles follow the last accepted native surface without allocating a mesh.
+        internal static Vector3[] BuildSceneVertices(TerrainData ground, float chunkSize)
+        {
+            int side = Divisions + 1;
+            float step = 1f / Divisions;
+            float[,] heightsMetres = ground != null ? ground.GetInterpolatedHeights(0f, 0f, side, side, step, step) : null;
+            return BuildVertices(heightsMetres, chunkSize, 1f);
+        }
+
+        internal static void DrawSceneGrid(Vector3[] vertices)
+            => UnityEditor.Handles.DrawLines(vertices, SceneLineIndices);
+#endif
+
+        private static Vector3[] BuildVertices(float[,] heights, float chunkSize, float heightScale)
+        {
             int div = Divisions;
             int side = div + 1;
             int vertCount = side * side;
@@ -69,13 +96,19 @@ namespace UniverseCreator.TerrainSystem
                         // this is a placeholder that lives for a few frames.
                         int sx = Mathf.Clamp(Mathf.RoundToInt(x / (float)div * (hx - 1)), 0, hx - 1);
                         int sz = Mathf.Clamp(Mathf.RoundToInt(z / (float)div * (hz - 1)), 0, hz - 1);
-                        y = heights[sz, sx] * maxHeight;
+                        y = heights[sz, sx] * heightScale;
                     }
 
                     verts[z * side + x] = new Vector3(x * step, y, z * step);
                 }
             }
+            return verts;
+        }
 
+        private static int[] BuildLineIndices()
+        {
+            int div = Divisions;
+            int side = div + 1;
             // Two families of polylines: one along X per row, one along Z per column.
             int segments = side * div * 2;
             int[] indices = new int[segments * 2];
@@ -99,14 +132,7 @@ namespace UniverseCreator.TerrainSystem
                 }
             }
 
-            mesh.Clear();
-            mesh.vertices = verts;
-            mesh.SetIndices(indices, MeshTopology.Lines, 0);
-
-            // Bounds by hand: RecalculateBounds on a line mesh is fine, but the height
-            // range is already known and this avoids a pass over the vertices.
-            mesh.bounds = new Bounds(new Vector3(chunkSize * 0.5f, maxHeight * 0.5f, chunkSize * 0.5f),
-                                     new Vector3(chunkSize, maxHeight, chunkSize));
+            return indices;
         }
 
         /// <summary>

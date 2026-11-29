@@ -69,6 +69,18 @@ namespace UniverseCreator.TerrainSystem
     /// <summary>UC-T03-08: immutable selection evidence for eligible lakes; a shortfall never floods additional terrain.</summary>
     public sealed class LakeDistributionReport
     {
+        // Task 37: compact handoff from the graph's selected depression to the Scene shoreline fit.
+        internal readonly struct Basin
+        {
+            internal readonly UnityEngine.Vector3 Floor;
+            internal readonly float SpillMetres, SearchHalfExtent;
+
+            internal Basin(UnityEngine.Vector3 floor, float spillMetres, float searchHalfExtent)
+            { Floor = floor; SpillMetres = spillMetres; SearchHalfExtent = searchHalfExtent; }
+        }
+
+        internal Basin[] Basins { get; set; }
+
         /// <summary>Resolved requested count; -1 means the caller requested all eligible basins.</summary>
         public int RequestedCount { get; internal set; }
         /// <summary>Connected bodies satisfying the authored depth and resolved area limits.</summary>

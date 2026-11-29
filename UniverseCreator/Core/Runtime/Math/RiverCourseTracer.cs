@@ -77,15 +77,32 @@ namespace UniverseCreator
         public static RiverSearchResult TraceDownhill(float[] height, int resX, int resZ, int sourceIndex,
             float sea, float uphillPenalty, Vector2 cellSizeMetres, float worldHeightMetres, int maxVisits,
             RiverSearchWorkspace workspace, Func<bool> cancelled = null)
+            => Trace(height, resX, resZ, sourceIndex, sea, uphillPenalty, cellSizeMetres, worldHeightMetres,
+                maxVisits, workspace, cancelled, null);
+
+        // Task 37: production seeded channels use actual ground and classified receiving water.
+        internal static RiverSearchResult TraceValley(float[] height, int resX, int resZ, int sourceIndex,
+            bool[] outlets, float valleyPreference, Vector2 cellSizeMetres, float worldHeightMetres, int maxVisits,
+            RiverSearchWorkspace workspace, Func<bool> cancelled)
+        {
+            if (outlets == null || outlets.Length < (long)resX * resZ)
+                return new RiverSearchResult(RiverSearchStatus.InvalidInput, null, 0, 0, 0, double.NaN, System.Diagnostics.Stopwatch.GetTimestamp());
+            return Trace(height, resX, resZ, sourceIndex, 0f, valleyPreference, cellSizeMetres, worldHeightMetres,
+                maxVisits, workspace, cancelled, outlets);
+        }
+
+        private static RiverSearchResult Trace(float[] height, int resX, int resZ, int sourceIndex,
+            float sea, float penalty, Vector2 cellSizeMetres, float worldHeightMetres, int maxVisits,
+            RiverSearchWorkspace workspace, Func<bool> cancelled, bool[] outlets)
         {
             if (!ValidGrid(height, resX, resZ, sourceIndex) || workspace == null || workspace.Capacity < (long)resX * resZ ||
-                maxVisits <= 0 || !RiverSearchWorkspace.Finite(sea) || !RiverSearchWorkspace.Finite(uphillPenalty) || uphillPenalty < 0f ||
+                maxVisits <= 0 || !RiverSearchWorkspace.Finite(sea) || !RiverSearchWorkspace.Finite(penalty) || penalty < 0f ||
                 !RiverSearchWorkspace.Finite(cellSizeMetres.x) || cellSizeMetres.x <= 0f ||
                 !RiverSearchWorkspace.Finite(cellSizeMetres.y) || cellSizeMetres.y <= 0f ||
                 !RiverSearchWorkspace.Finite(worldHeightMetres) || worldHeightMetres <= 0f)
                 return new RiverSearchResult(RiverSearchStatus.InvalidInput, null, 0, 0, 0, double.NaN, System.Diagnostics.Stopwatch.GetTimestamp());
-            return workspace.Trace(height, resX, resZ, sourceIndex, sea, uphillPenalty, cellSizeMetres.x,
-                cellSizeMetres.y, worldHeightMetres, Math.Min(maxVisits, resX * resZ), cancelled);
+            return workspace.Trace(height, resX, resZ, sourceIndex, sea, penalty, cellSizeMetres.x,
+                cellSizeMetres.y, worldHeightMetres, Math.Min(maxVisits, resX * resZ), cancelled, outlets);
         }
 
         private static bool ValidGrid(float[] height, int resX, int resZ, int source)

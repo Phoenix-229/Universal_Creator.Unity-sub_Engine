@@ -6,6 +6,8 @@ using UnityEngine.Rendering;
 using System.Threading.Tasks;
 using UnityEditor.SceneManagement;
 using UnityEngine.SceneManagement;
+using UniverseCreator.TerrainSystem;
+using UniverseCreator.TerrainSystem.Lighting;
 #if UC_URP
 using UnityEngine.Rendering.Universal;
 #endif
@@ -14,8 +16,8 @@ namespace UniverseCreator.Editor.Diagnostics
 {
     public static partial class UCSelfTest
     {
-        /// <summary>Renders an actual native Terrain through a bounded URP camera in daylight, moonlit night and zero illumination.</summary>
-        /// <remarks>Isolated graphics batch entry; uses unchanged 513 height samples and a 64-square camera target.
+        /// <summary>Renders native Terrain through URP in midday sun and shadow, horizon lighting, moonlight and authored point/spot illumination.</summary>
+        /// <remarks>Isolated graphics batch entry; uses 513 height samples, 512 control samples and a 64-square camera target.
         /// Checks finite pixels, light response, height/collider identity and hidden-terrain control, then restores the scene/pipeline
         /// and destroys owned resources. This is a controlled camera check, not host-world appearance or device performance.</remarks>
         /// <exception cref="InvalidOperationException">Not in graphics batch mode or the installed URP cannot render the request.</exception>
@@ -56,20 +58,24 @@ namespace UniverseCreator.Editor.Diagnostics
                 if (reload == null) throw new InvalidOperationException("Installed URP resource reloader is unavailable.");
                 reload.Invoke(null, new object[] { renderer, "Packages/com.unity.render-pipelines.universal" });
                 pipeline = UniversalRenderPipelineAsset.Create(renderer); pipeline.msaaSampleCount = 1;
+                Check(pipeline.additionalLightsRenderingMode == LightRenderingMode.PerPixel,
+                    "UC repair 36: installed transient URP uses its verified per-pixel additional-light default.");
                 GraphicsSettings.defaultRenderPipeline = pipeline; QualitySettings.renderPipeline = pipeline;
                 Shader shader = Shader.Find("UniverseCreator/TerrainLit");
                 if (shader == null) throw new InvalidOperationException("TerrainLit is unavailable.");
                 material = new Material(shader) { enableInstancing = true };
                 material.SetFloat("_OcclusionStrength", 0); material.SetFloat("_SmoothnessRemapMax", 0);
-                albedo = new Texture2D(1, 1, TextureFormat.RGBA32, false, true);
-                albedo.SetPixel(0, 0, new Color(0.4f, 0.25f, 0.12f, 1)); albedo.Apply(false, false);
-                layer = new TerrainLayer { diffuseTexture = albedo, tileSize = new Vector2(8, 8), smoothness = 0 };
-                data = new TerrainData { heightmapResolution = 513, alphamapResolution = 32, size = new Vector3(32, 100, 32) };
+                // UC repair 36: a darker neighbouring patch makes lost material contrast observable in actual native pixels.
+                albedo = new Texture2D(2, 1, TextureFormat.RGBA32, false, true) { filterMode = FilterMode.Point };
+                albedo.SetPixel(0, 0, new Color(0.4f, 0.25f, 0.12f, 1));
+                albedo.SetPixel(1, 0, new Color(0.2f, 0.125f, 0.06f, 1)); albedo.Apply(false, false);
+                layer = new TerrainLayer { diffuseTexture = albedo, tileSize = new Vector2(32, 32), smoothness = 0 };
+                data = new TerrainData { heightmapResolution = 513, alphamapResolution = 512, size = new Vector3(32, 100, 32) };
                 var heights = new float[513, 513];
                 for (int z = 0; z < 513; z++) for (int x = 0; x < 513; x++) heights[z, x] = 0.1f;
                 data.SetHeights(0, 0, heights); data.terrainLayers = new[] { layer };
-                var weights = new float[32, 32, 1];
-                for (int z = 0; z < 32; z++) for (int x = 0; x < 32; x++) weights[z, x, 0] = 1;
+                var weights = new float[512, 512, 1];
+                for (int z = 0; z < 512; z++) for (int x = 0; x < 512; x++) weights[z, x, 0] = 1;
                 data.SetAlphamaps(0, 0, weights);
                 GameObject ground = Terrain.CreateTerrainGameObject(data); ground.layer = 31;
                 var terrain = ground.GetComponent<Terrain>(); terrain.materialTemplate = material;
@@ -91,15 +97,19 @@ namespace UniverseCreator.Editor.Diagnostics
                 await Task.Delay(100);
                 var request = new UniversalRenderPipeline.SingleCameraRequest { destination = target };
                 if (!RenderPipeline.SupportsRenderRequest(camera, request)) throw new InvalidOperationException("Installed pipeline rejects the camera render request.");
+                Color ReadNative(int x)
+                {
+                    RenderPipeline.SubmitRenderRequest(camera, request);
+                    RenderTexture.active = target; pixels.ReadPixels(new Rect(x, 32, 1, 1), 0, 0, false); pixels.Apply(false, false);
+                    return pixels.GetPixel(0, 0);
+                }
                 float day = 0, night = 0;
                 for (int mode = 0; mode < 4; mode++)
                 {
                     light.intensity = mode == 0 || mode == 3 ? 1 : mode == 1 ? 0.05f : 0;
                     light.color = mode == 1 ? new Color(0.7f, 0.8f, 1) : Color.white;
                     terrain.drawHeightmap = mode != 3;
-                    RenderPipeline.SubmitRenderRequest(camera, request);
-                    RenderTexture.active = target; pixels.ReadPixels(new Rect(32, 32, 1, 1), 0, 0, false); pixels.Apply(false, false);
-                    Color sample = pixels.GetPixel(0, 0); float peak = Mathf.Max(sample.r, Mathf.Max(sample.g, sample.b));
+                    Color sample = ReadNative(20); float peak = Mathf.Max(sample.r, Mathf.Max(sample.g, sample.b));
                     Console.WriteLine("UC_NATIVE_TERRAIN mode=" + mode + " rgba=" + sample.ToString("F6"));
                     Check(!float.IsNaN(peak) && !float.IsInfinity(peak), "UC repair 32: native camera pixels are finite, mode " + mode);
                     if (mode == 0) { day = peak; Check(day > 0.02f, "UC repair 32: native Terrain is visible in daylight."); }
@@ -107,7 +117,100 @@ namespace UniverseCreator.Editor.Diagnostics
                     else Check(peak < 0.0001f, "UC repair 32: native " + (mode == 2 ? "zero-light" : "hidden-terrain") + " control has no artificial brightness.");
                 }
                 terrain.drawHeightmap = true;
+                var root = new GameObject("UC native horizon driver fixture"); root.SetActive(false);
+                var world = root.AddComponent<UniverseCreatorObject>(); world.enabled = false; world.autoRegenerate = false;
+                var weather = root.AddComponent<UCWeatherSystemManager>(); weather.enabled = false;
+                var lighting = root.AddComponent<UCLightingSystemManager>(); lighting.enabled = false; lighting.sun = light;
+                root.SetActive(true);
+
+                // Task 37: measure the same ground pixel with and without a shadow so its albedo is controlled.
+                weather.cloudCoverage = weather.fogDensity = 0;
+                var noon = HorizonSample(weather.SampleEnvironmentAt(Vector3.zero).Weather, 70, 90);
+                bool noonAdmitted = lighting.BeginSampleLighting(camera, noon, out var noonPrevious, out _);
+                Check(noonAdmitted, "Task 37: native midday view admitted.");
+                if (noonAdmitted)
+                {
+                    GameObject caster = null;
+                    try
+                    {
+                        RenderSettings.fog = false;
+                        Color lit = ReadNative(20), dark = ReadNative(44);
+                        caster = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                        caster.layer = ground.layer;
+                        caster.transform.position = new Vector3(13, 14, 16);
+                        caster.transform.localScale = new Vector3(4, 2, 4);
+                        var casterRenderer = caster.GetComponent<MeshRenderer>();
+                        casterRenderer.sharedMaterial = pipeline.defaultMaterial;
+                        casterRenderer.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+                        light.shadows = LightShadows.Hard;
+                        Color shaded = ReadNative(20);
+                        Console.WriteLine("UC_NATIVE_MIDDAY defaultDirectionalPeak=" + day + " lit=" + lit.ToString("F6") +
+                            " dark=" + dark.ToString("F6") + " shaded=" + shaded.ToString("F6"));
+                        Check(IsFinite(lit.r) && lit.r < 1 && lit.r > lit.g && lit.g > lit.b && lit.b > 0 &&
+                            lit.r > dark.r * 1.5f && lit.g > dark.g * 1.5f && dark.r > 0,
+                            "Task 37: midday terrain preserves brown colour and texture contrast without clipping.");
+                        Check(IsFinite(shaded.r) && shaded.r > 0 && shaded.r < lit.r * 0.85f,
+                            "Task 37: a noon directional shadow darkens native ground with visible diffuse fill.");
+                    }
+                    finally
+                    {
+                        if (caster != null) UnityEngine.Object.DestroyImmediate(caster);
+                        light.shadows = LightShadows.None;
+                        UCLightingSystemManager.RestoreSampleLighting(noonPrevious);
+                    }
+                }
+                foreach (float cover in new[] { 0f, 1f })
+                {
+                    weather.cloudCoverage = cover; weather.fogDensity = 0;
+                    var skyWeather = weather.SampleEnvironmentAt(Vector3.zero).Weather;
+                    foreach (ExposureMode mode in new[] { ExposureMode.Physical, ExposureMode.Adaptive })
+                    {
+                        lighting.settings.exposureMode = mode;
+                        foreach (float elevation in new[] { -10f, -8f, -6f, -4f, -2f, 0f, 2f })
+                        {
+                            var sample = HorizonSample(skyWeather, elevation, 90);
+                            lighting.ResetEnvironmentLighting();
+                            bool admitted = lighting.BeginSampleLighting(camera, sample, out var previous, out _);
+                            Check(admitted, "UC repair 36: native horizon view admitted.");
+                            if (!admitted) continue;
+                            try
+                            {
+                                RenderSettings.fog = false;
+                                Color bright = ReadNative(20), dark = ReadNative(44);
+                                Console.WriteLine("UC_NATIVE_HORIZON elevation=" + elevation + " cloud=" + cover + " mode=" + mode +
+                                    " bright=" + bright.ToString("F6") + " dark=" + dark.ToString("F6"));
+                                Check(IsFinite(bright.r) && IsFinite(bright.g) && IsFinite(bright.b) && bright.r > 0.00001f && bright.maxColorComponent < 1,
+                                    "UC repair 36: native horizon ground remains visible without clipping: " + elevation + "/" + cover + "/" + mode);
+                                Check(bright.r > dark.r * 1.5f && bright.g > dark.g * 1.5f && dark.r > 0,
+                                    "UC repair 36: native horizon material preserves light/dark texture contrast.");
+                            }
+                            finally { UCLightingSystemManager.RestoreSampleLighting(previous); }
+                        }
+                    }
+                }
+                UnityEngine.Object.DestroyImmediate(root);
+                light.enabled = false; RenderSettings.ambientProbe = new SphericalHarmonicsL2(); RenderSettings.fog = false;
+                var localLight = new GameObject("UC authored additional-light fixture").AddComponent<Light>();
+                localLight.cullingMask = 1 << 31; localLight.color = Color.white; localLight.intensity = 10;
+                localLight.range = 24; localLight.shadows = LightShadows.None;
+                foreach (LightType type in new[] { LightType.Point, LightType.Spot })
+                {
+                    localLight.type = type; localLight.spotAngle = 30; localLight.innerSpotAngle = 20;
+                    localLight.transform.SetPositionAndRotation(new Vector3(12, 14, 16), Quaternion.Euler(90, 0, 0));
+                    float near = ReadNative(20).maxColorComponent, outside = ReadNative(60).maxColorComponent;
+                    localLight.transform.position = new Vector3(12, 18, 16);
+                    float far = ReadNative(20).maxColorComponent;
+                    localLight.enabled = false; float unlit = ReadNative(20).maxColorComponent; localLight.enabled = true;
+                    Console.WriteLine("UC_NATIVE_ADDITIONAL type=" + type + " near=" + near + " far=" + far + " outside=" + outside + " unlit=" + unlit);
+                    Check(IsFinite(near) && near > 0.001f && far > 0 && far < near * 0.8f,
+                        "UC repair 36: native Terrain responds to authored " + type + " light with distance falloff.");
+                    Check(unlit < 0.0001f && outside < near,
+                        "UC repair 36: additional illumination leaves unlit/distant ground darker.");
+                    if (type == LightType.Spot) Check(outside < near * 0.05f, "UC repair 36: native Terrain respects the authored spot cone.");
+                }
+                UnityEngine.Object.DestroyImmediate(localLight.gameObject);
                 Check(data.heightmapResolution == 513 && Mathf.Abs(data.GetHeight(256, 256) - 10) < 0.01f &&
+                    data.alphamapResolution == 512 &&
                     terrain.terrainData == data && ground.GetComponent<TerrainCollider>().terrainData == data,
                     "UC repair 32: camera/light transitions preserve full-resolution native heights and collider identity.");
                 Check(!ShaderUtil.ShaderHasError(shader), "UC repair 32: native Terrain variants compile without shader errors.");

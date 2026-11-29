@@ -314,11 +314,13 @@ namespace UniverseCreator.Nodes.Selectors
             // UC-T03-08: resolve once in world units, never per chunk or by changing the fill elevation.
             var distribution = (lakeDistribution ?? new LakeDistributionSettings()).Resolve(
                 (double)tile.fullWorldSize.x * tile.fullWorldSize.z, 0, 0, 0, Mathf.Max(0f, minAreaSquareMetres));
+            Matrix selectionMask = inputMask == null ? null : ReadSelectionMask(tile, inputMask, stop);
+            if (stop != null && stop.StopRequested) return null;
             using var lakeSelectionMemory = tile.ReserveProductMemory(4096L + (long)solve.resX * solve.resZ * 64L); // UC-T03-08: selection scratch remains admitted through sampling.
             float[] worldLevel = LakeSurface(solve, floor, sea, distribution.MinimumAreaM2, distribution.MaximumAreaM2,
-                lakeDistribution != null && lakeDistribution.scaleToWorld ? distribution.TargetCount : -1, out var report, stop);
+                lakeDistribution != null && lakeDistribution.scaleToWorld ? distribution.TargetCount : -1, out var report, stop, selectionMask);
             if (stop != null && stop.StopRequested) return null;
-            tile.AddPublication(new LakeDistributionGraphPublication(id + ":lakes", report));
+            LakeDistributionGraphPublication.Publish(tile, id + ":lakes", report, src, solve, worldLevel, inputMask, stop);
 
             float[] level = solve.ReadAtChunk(worldLevel, dst, WorldRead.Minimum, stop); // UC-T03-04: cancel during chunk reads.
             if (stop != null && stop.StopRequested) return null;
@@ -356,6 +358,31 @@ namespace UniverseCreator.Nodes.Selectors
             return dst;
         }
 
+        // Task 37: all chunks must choose the same basin set, including chunks that
+        // do not contain a basin floor. Keep the coarse mask under the revision budget.
+        private Matrix ReadSelectionMask(TileData tile, Matrix localMask, StopToken stop)
+        {
+            if (tile.Graph == null) return localMask;
+            int resolution = TileWindows.DrainageResolution(drainageResolution);
+
+            Matrix Read(StopToken token)
+            {
+                TileData view = TileWindows.WholeWorld(tile, resolution);
+                try
+                {
+                    Matrix mask = view.PullInput(this, 1, token) as Matrix;
+                    tile.TrackProductMemory(mask, id + ":lake-selection-mask");
+                    return mask;
+                }
+                finally { tile.RetireMemoryView(view); }
+            }
+
+            var cache = tile.drainageCache;
+            if (cache == null) return Read(stop);
+            string key = cache.BuildInputKey(this, 1, tile, resolution, 0f, false) + "|lake-selection-mask";
+            return cache.GetOrComputeProduct(key, Read, stop, tile);
+        }
+
         /// <summary>
         /// World-scale water surface: the spill elevation of every basin large enough
         /// to be a lake, and bare ground everywhere else.
@@ -377,7 +404,7 @@ namespace UniverseCreator.Nodes.Selectors
         // UC-T03-08: select only already eligible connected pools. Count limits never alter filled heights.
         // Largest area ranks first, lowest solve cell breaks ties; one membership scan bounds retained work.
         internal static float[] LakeSurface(WorldDrainage solve, float floor, float sea, float minArea,
-            float maxArea, int maximumCount, out LakeDistributionReport report, StopToken stop)
+            float maxArea, int maximumCount, out LakeDistributionReport report, StopToken stop, Matrix selectionMask = null)
         {
             report = null;
             if (solve == null || solve.height == null || solve.height.arr == null || solve.filled == null ||
@@ -412,7 +439,7 @@ namespace UniverseCreator.Nodes.Selectors
             int[] body = new int[count];
             int[] membership = new int[count];
             for (int i = 0; i < count; i++) membership[i] = -1;
-            var eligible = new System.Collections.Generic.List<(int start, float area)>();
+            var eligible = new System.Collections.Generic.List<(int start, float area, LakeDistributionReport.Basin basin)>();
 
             for (int start = 0; start < count; start++)
             {
@@ -443,9 +470,32 @@ namespace UniverseCreator.Nodes.Selectors
                 float area = solve.AreaOfCells(size);
                 if (area < minArea || area > maxArea) continue;
 
+                int deepest = start;
+                int minX = resX, minZ = resZ, maxX = 0, maxZ = 0;
                 for (int k = 0; k < size; k++)
-                    membership[body[k]] = eligible.Count;
-                eligible.Add((start, area));
+                {
+                    int cell = body[k];
+                    if (filled[cell] - ground[cell] > filled[deepest] - ground[deepest] ||
+                        (filled[cell] - ground[cell] == filled[deepest] - ground[deepest] && cell < deepest)) deepest = cell;
+                    int x = cell % resX, z = cell / resX;
+                    minX = Mathf.Min(minX, x); maxX = Mathf.Max(maxX, x);
+                    minZ = Mathf.Min(minZ, z); maxZ = Mathf.Max(maxZ, z);
+                }
+                Vector2 pitch = solve.height.PixelSize;
+                int seedX = deepest % resX, seedZ = deepest / resX;
+                Vector3 position = solve.height.PixelToWorld(solve.height.rect.offset.x + seedX, solve.height.rect.offset.z + seedZ);
+                if (selectionMask != null)
+                {
+                    // Task 37: eligibility follows the mask at the basin floor. The
+                    // accepted body still fills to its natural spill elevation.
+                    Vector2 pixel = selectionMask.WorldToPixel(position.x, position.z);
+                    if (!(selectionMask.GetInterpolated(pixel.x, pixel.y) > 0f)) continue;
+                }
+                for (int k = 0; k < size; k++) membership[body[k]] = eligible.Count;
+                float radius = Mathf.Max((Mathf.Max(seedX - minX, maxX - seedX) + 2) * pitch.x,
+                    (Mathf.Max(seedZ - minZ, maxZ - seedZ) + 2) * pitch.y);
+                float spill = position.y + (filled[deepest] - ground[deepest]) * solve.height.worldHeight;
+                eligible.Add((start, area, new LakeDistributionReport.Basin(position, spill, radius)));
             }
 
             System.Collections.Generic.List<int> ranked = null;
@@ -458,10 +508,12 @@ namespace UniverseCreator.Nodes.Selectors
             }
             int selectedCount = maximumCount < 0 ? eligible.Count : Mathf.Min(maximumCount, eligible.Count);
             var selected = new bool[eligible.Count];
-            report = new LakeDistributionReport { RequestedCount = maximumCount, EligibleCount = eligible.Count, SelectedCount = selectedCount };
+            report = new LakeDistributionReport { RequestedCount = maximumCount, EligibleCount = eligible.Count,
+                SelectedCount = selectedCount, Basins = new LakeDistributionReport.Basin[selectedCount] };
             for (int i = 0; i < selectedCount; i++)
             {
                 int bodyIndex = ranked != null ? ranked[i] : i; selected[bodyIndex] = true; float area = eligible[bodyIndex].area;
+                report.Basins[i] = eligible[bodyIndex].basin;
                 report.SelectedAreaM2 += area;
                 report.SmallestAreaM2 = i == 0 ? area : Mathf.Min(report.SmallestAreaM2, area);
                 report.LargestAreaM2 = Mathf.Max(report.LargestAreaM2, area);

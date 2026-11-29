@@ -38,6 +38,7 @@
 // -----------------------------------------------------------------------------
 
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using UnityEngine;
 using UniverseCreator.Nodes;
 using UniverseCreator.Nodes.Creators;
@@ -591,6 +592,10 @@ namespace UniverseCreator.TerrainSystem
         /// <summary>Saved basin family for level natural bodies; Legacy retains existing assets' authored profile and depth controls.</summary>
         [Tooltip("Basin formation model beneath the accepted shoreline. Existing outlines, per-node depths and water levels stay authoritative. Legacy retains the original profile.")]
         public LakeFormation lakeFormation;
+
+        // Task 37: retain the selected basin separately from the lake's editable placement.
+        [SerializeField, HideInInspector] internal bool hasGeneratedLakeBasin;
+        [SerializeField, HideInInspector] internal Vector3 generatedLakeBasinLocal;
 
         /// <summary>Later sediment infill smoothing, 0..1; zero retains formation relief. Ignored by Legacy and river/ocean excavation.</summary>
         [Range(0, 1), Tooltip("0 preserves formation relief; 1 smooths later sediment infill. The waterline and authored maximum depths stay fixed.")]
@@ -1422,6 +1427,9 @@ namespace UniverseCreator.TerrainSystem
         /// must fit real wet ground; a procedural reader uses the accepted bed/level.
         /// </summary>
         public void BuildDig(bool reapplyToTerrain)
+            => BuildDigAsync(reapplyToTerrain, null).GetAwaiter().GetResult();
+
+        private async Task BuildDigAsync(bool reapplyToTerrain, ChunkManager archivedGround)
         {
             if (carve == null) carve = new WaterCarveLayer();
 
@@ -1462,7 +1470,7 @@ namespace UniverseCreator.TerrainSystem
                 carve.corridorMetres = ValleyCorridorMetres;
             }
             else
-                BuildLevelDig();
+                await BuildLevelDigAsync(archivedGround);
 
             carve.RecomputeBounds();
 
@@ -2227,7 +2235,7 @@ namespace UniverseCreator.TerrainSystem
         /// the body sits is where the carve happens": outside the ring and its bevel,
         /// HeightAt returns the ground it was handed, untouched.
         /// </summary>
-        private void BuildLevelDig()
+        private async Task BuildLevelDigAsync(ChunkManager archivedGround)
         {
             carve.profile = bedProfile;
             carve.bankExponent = bankProfile;
@@ -2296,7 +2304,7 @@ namespace UniverseCreator.TerrainSystem
             // them and the water routes around them. Small ones carry no mask and are
             // dug to the bed. The ocean is exempt: its "islands" are continents above
             // sea level, already handled by the bevel-against-level shore cut. (T22.D/E)
-            if (!carve.bevelOnly) BuildIslandMask(ring, carve.surfaceY);
+            if (!carve.bevelOnly) await BuildIslandMaskAsync(ring, carve.surfaceY, archivedGround);
         }
 
         /// <summary>
@@ -2402,7 +2410,7 @@ namespace UniverseCreator.TerrainSystem
         /// only the components whose area reaches the island floor. Leaves the mask null
         /// when nothing qualifies, which is the common case and the old behaviour.
         /// </summary>
-        private void BuildIslandMask(List<Vector3> ring, float surfaceY)
+        private async Task BuildIslandMaskAsync(List<Vector3> ring, float surfaceY, ChunkManager archivedGround)
         {
             carve.islandMask = null;
             carve.islandCols = 0;
@@ -2435,6 +2443,19 @@ namespace UniverseCreator.TerrainSystem
 
             int n = cols * rows;
             bool[] above = new bool[n];
+            float[] savedGround = null;
+#if UNITY_EDITOR
+            using var samples = archivedGround != null
+                ? CarveWorld.ProductMemory.Reserve(32L + (long)n * sizeof(float))
+                : null;
+            if (archivedGround != null)
+            {
+                savedGround = new float[n];
+                await archivedGround.FillArchivedWaterGroundAsync(savedGround, cols, rows,
+                    new Vector2(minX + 0.5f * cell, minZ + 0.5f * cell),
+                    new Vector2(cell, 0f), new Vector2(0f, cell), pristine: true);
+            }
+#endif
 
             for (int r = 0; r < rows; r++)
             {
@@ -2443,7 +2464,9 @@ namespace UniverseCreator.TerrainSystem
                 {
                     float wx = minX + (c + 0.5f) * cell;
                     if (!PointInRingXZ(ring, wx, wz)) continue;
-                    if (SampleGround(wx, wz) >= surfaceY) above[r * cols + c] = true;
+                    int index = r * cols + c;
+                    float ground = savedGround == null ? SampleGround(wx, wz) : savedGround[index];
+                    if (float.IsFinite(ground) && ground >= surfaceY) above[index] = true;
                 }
             }
 
@@ -2632,7 +2655,24 @@ namespace UniverseCreator.TerrainSystem
         {
             // UC-T04-05B: deleting the final segment is not a failed replacement fit.
             if (shape == ShapeMode.RiverSpline && (outline == null || outline.Count < 2)) { Clear(); return; }
-            WaterBodyData body = BuildData();
+            PublishSurface(BuildData());
+        }
+
+#if UNITY_EDITOR
+        // UC repair 37: generated level bodies have no authored junction references.
+        // The ordered settlement pass also uses archived ground for existing level bodies.
+        internal async Task RebuildArchivedLevelBodyAsync(ChunkManager archivedGround, bool rebuildDig)
+        {
+            if (shape == ShapeMode.RiverSpline)
+                throw new System.InvalidOperationException("Archived level water requires a level footprint.");
+            // UC repair 37: settlement folds all registered digs into the world once.
+            if (rebuildDig) await BuildDigAsync(false, archivedGround);
+            PublishSurface(await BuildDataAsync(archivedGround));
+        }
+#endif
+
+        private void PublishSurface(WaterBodyData body)
+        {
             if (body == null)
             {
                 // UC-T04-07: a rejected fit cannot preserve a surface from a retired world revision.
@@ -2759,8 +2799,11 @@ namespace UniverseCreator.TerrainSystem
         /// the geometry without instantiating anything.
         /// </summary>
         public WaterBodyData BuildData()
+            => BuildDataAsync(null).GetAwaiter().GetResult();
+
+        private async Task<WaterBodyData> BuildDataAsync(ChunkManager archivedGround)
         {
-            Terrain[] terrains = bedSource == BedSource.Terrain ? Terrain.activeTerrains : null;
+            Terrain[] terrains = bedSource == BedSource.Terrain && archivedGround == null ? Terrain.activeTerrains : null;
 
             // A river's surface is a descending swept ribbon along its course; every
             // other body is a level sheet. The river branch reuses the SAME grid +
@@ -2768,7 +2811,7 @@ namespace UniverseCreator.TerrainSystem
             // mask is the channel band - so there is one mesh builder, not two.
             WaterBodyData body = shape == ShapeMode.RiverSpline
                 ? BuildRiverBody(terrains)
-                : BuildLevelBody(terrains);
+                : await BuildLevelBodyAsync(terrains, archivedGround);
 
 
             if (body == null) return null;
@@ -2797,7 +2840,7 @@ namespace UniverseCreator.TerrainSystem
             return FitWidthToTrench(false) ? BuildFittedRiverSurface(terrains) : null;
         }
 
-        private WaterBodyData BuildLevelBody(Terrain[] terrains)
+        private async Task<WaterBodyData> BuildLevelBodyAsync(Terrain[] terrains, ChunkManager archivedGround)
         {
             // Footprint in LOCAL metres. Building in local space and only going to
             // world for the terrain sample is what makes a rotated pool rotate its
@@ -2848,6 +2891,24 @@ namespace UniverseCreator.TerrainSystem
             int gz = Mathf.Clamp(Mathf.CeilToInt(halfZ * 2f / cell) + 1, 2, 512);
 
             int n = gx * gz;
+            float[] savedGround = null;
+#if UNITY_EDITOR
+            using var samples = archivedGround != null && bedSource == BedSource.Terrain
+                ? CarveWorld.ProductMemory.Reserve(32L + (long)n * sizeof(float))
+                : null;
+            if (samples != null)
+            {
+                savedGround = new float[n];
+                var matrix = transform.localToWorldMatrix;
+                Vector3 first = matrix.MultiplyPoint3x4(new Vector3(centreX - halfX, 0f, centreZ - halfZ));
+                Vector3 col = matrix.MultiplyVector(new Vector3(cell, 0f, 0f));
+                Vector3 row = matrix.MultiplyVector(new Vector3(0f, 0f, cell));
+                await archivedGround.FillArchivedWaterGroundAsync(savedGround, gx, gz, new Vector2(first.x, first.z),
+                    new Vector2(col.x, col.z), new Vector2(row.x, row.z), pristine: false);
+                if (this == null || matrix != transform.localToWorldMatrix)
+                    throw new System.OperationCanceledException("The water footprint moved during ground sampling.");
+            }
+#endif
             float[] surf = new float[n];
             float[] depth = new float[n];
             bool[] wet = new bool[n];
@@ -2883,9 +2944,10 @@ namespace UniverseCreator.TerrainSystem
 
                     Vector3 world = transform.TransformPoint(new Vector3(lx, 0f, lz));
 
-                    float ground = bedSource == BedSource.FlatFloor
-                        ? surfaceY - flatFloorDepthMetres
-                        : SampleGround(terrains, world, surfaceY - flatFloorDepthMetres);
+                    float floor = surfaceY - flatFloorDepthMetres;
+                    float ground = savedGround != null
+                        ? (float.IsFinite(savedGround[i]) ? savedGround[i] : floor)
+                        : SampleGround(terrains, world, floor);
 
                     // A FlatFloor body sits in its own pit at a fixed depth and is meant
                     // to fill its whole footprint, so it never reads the carve. A

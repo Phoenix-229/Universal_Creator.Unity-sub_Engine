@@ -144,6 +144,16 @@ namespace UniverseCreator.Nodes
         private readonly float mppX;
         private readonly float mppZ;
 
+        // Task 37: lake and coast consumers keep the original shared solve.
+        internal WorldDrainage RouteRiversOnGround(bool[] water, StopToken stop)
+        {
+            System.Func<bool> cancelled = stop == null ? null : () => stop.StopRequested;
+            int[] path = Hydrology.RiverFlowDirection(height.arr, filled, dir, water, resX, resZ, mppX, mppZ, cancelled);
+            if (ReferenceEquals(path, dir) || (stop != null && stop.StopRequested)) return this;
+            var drainage = Hydrology.FlowAccumulation(path, resX, resZ, null, cancelled);
+            return new WorldDrainage(height, filled, path, drainage);
+        }
+
         private WorldDrainage(Matrix source, float[] filled, int[] dir, float[] accum)
         {
             height = source;

@@ -1180,12 +1180,12 @@ namespace UniverseCreator.TerrainSystem
             // so the lake solve runs on the same grid the author's water nodes did.
             if (lakeFill != null)
             {
+                // Task 37: scene settlement resolves the same report key as the reached Lake Fill.
+                native.id = lakeFill.id;
                 native.drainageResolution = lakeFill.drainageResolution;
-            }
-
-            if (lakeFill != null)
-            {
                 native.minLakeDepth = lakeFill.minDepth;
+                native.minimumAreaSquareMetres = Mathf.Max(0f, lakeFill.minAreaSquareMetres);
+                native.lakeDistribution = lakeFill.lakeDistribution;
                 native.depthNormalise = lakeFill.depthNormalise;
                 native.shoreSoftness = lakeFill.shoreSoftness;
             }

@@ -485,6 +485,13 @@ namespace UniverseCreator.Editor.Inspectors
             IntBox("Resolution", "uc.resolution", ref uc.resolution, 33, 4097,
                    "Heightmap samples per chunk side. Snaps to 2^n+1.");
 
+#if UNITY_EDITOR_WIN
+            Toggle("Native Thermal Erosion", ref uc.useNativeThermalErosion,
+                "Optional Windows Editor kernel for subsequent rebuilds. C# runs automatically if the kernel is unavailable.");
+            ReadOnlyRow("Thermal Erosion", !uc.useNativeThermalErosion ? "Managed (off)" :
+                EditorApplication.isPlayingOrWillChangePlaymode ? "Managed (Play mode)" : ThermalErosionNative.Status);
+#endif
+
             Vector2Row("World Offset", ref uc.worldOriginOffset,
                        "Slides the sampling window through the noise field without moving the object.");
 
@@ -1322,7 +1329,12 @@ namespace UniverseCreator.Editor.Inspectors
                 new GUIContent("Generated Payload Budget (MiB)", "Minimum 16 MiB. Applied live. Excludes imported content and driver overhead."));
             EditorGUILayout.PropertyField(serializedObject.FindProperty("productMemoryAuto"),
                 new GUIContent("Auto-fit Budget", "Raise the budget to the recommended minimum for this grid/resolution (never above half of system RAM)."));
-            EditorGUILayout.HelpBox("Planning estimate for this world: " + uc.RecommendedProductMemoryMiB() + " MiB (accepted terrain plus working headroom).", MessageType.None);
+            if (!Application.isPlaying && uc.graph != null && uc.chunkCountPerSide > UniverseCreatorObject.WholeWorldClampGridSide)
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("fullDetailLargeWorld"),
+                    new GUIContent("Full-Detail Disk-Backed Rebuild", "Save every cell at the selected height resolution. Keep native terrain around the Chunk Manager focus in the Editor."));
+            }
+            EditorGUILayout.HelpBox("Planning estimate for this world: " + uc.RecommendedProductMemoryMiB() + " MiB (native terrain plus working headroom).", MessageType.None);
             EditorGUILayout.PropertyField(serializedObject.FindProperty("progressiveChunkReveal"),
                 new GUIContent("Progressive Chunk Reveal", "Show each accepted ground chunk during an editor rebuild. Water and dependent content still wait for settlement."));
             if (EditorGUI.EndChangeCheck())

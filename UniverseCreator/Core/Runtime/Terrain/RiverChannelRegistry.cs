@@ -55,6 +55,24 @@ namespace UniverseCreator.TerrainSystem
             lock (Gate) return groundVersions.TryGetValue(world.GenerationScheduler.CurrentRun.WorldId, out long version) ? version : 0;
         }
 
+        // Task 37: sample the admitted charges from the live owners without walking the published grids.
+        internal static (int Cells, long GroundBytes, int ChannelProducts, long ChannelBytes) MeasurePublicationMemory(Guid world)
+        {
+            lock (Gate)
+            {
+                if (!worlds.TryGetValue(world, out var owners)) return default;
+                long groundBytes = 0, channelBytes = 0;
+                var seen = new HashSet<ProductMemoryBudget.Entry>();
+                foreach (OwnedChannels owner in owners.Values)
+                {
+                    if (owner.Memory == null) continue;
+                    groundBytes += owner.Memory.Entry.Managed;
+                    channelBytes += owner.Memory.CountDependencyBytes(seen);
+                }
+                return (owners.Count, groundBytes, seen.Count, channelBytes);
+            }
+        }
+
         // UC-T03-11: Unity does not guarantee OnDestroy for a component that was never active.
         // Scene retirement owns that case; moving a live world to another scene preserves its records.
         private static void ObserveScenes()
@@ -217,58 +235,60 @@ namespace UniverseCreator.TerrainSystem
             sample = default; validity = RiverChannelValidity.InvalidInput;
             if (world == Guid.Empty || !RiverChannelSnapshot.Finite(x) || !RiverChannelSnapshot.Finite(z) ||
                 !RiverChannelSnapshot.Finite(radius) || radius < 0) return false;
+            RiverChannelSnapshot chosen, centreGround, leftGround, rightGround;
+            RiverChannelSnapshot.Candidate profile;
+            Vector2 left, right;
             lock (Gate)
             {
                 validity = RiverChannelValidity.NoCommittedWorld;
                 if (!worlds.TryGetValue(world, out var owners)) return false;
-                OwnedChannels chosen = null; string chosenKey = null;
-                foreach (var pair in owners)
-                {
-                    var value = pair.Value;
-                    if (value.Snapshot == null || !value.Snapshot.Covers(x, z) ||
-                        (requiredRevision > 0 && value.Run.Revision != requiredRevision)) continue;
-                    if (chosen == null || value.Run.Revision > chosen.Run.Revision ||
-                        (value.Run.Revision == chosen.Run.Revision && string.CompareOrdinal(pair.Key, chosenKey) < 0))
-                    { chosen = value; chosenKey = pair.Key; }
-                }
+                chosen = SelectGround(owners, x, z, requiredRevision);
                 validity = RiverChannelValidity.OutsideCoverage;
                 if (chosen == null) return false;
                 validity = RiverChannelValidity.NoChannel;
-                if (!chosen.Snapshot.FindProfile(x, z, radius, out var profile)) return false;
+                if (!chosen.FindProfile(x, z, radius, out profile)) return false;
                 Vector2 normal = new Vector2(-profile.Direction.y, profile.Direction.x);
-                Vector2 left = profile.Centre + normal * profile.Width, right = profile.Centre - normal * profile.Width;
-                validity = RiverChannelValidity.MissingGround;
-                if (!TryGround(owners, chosen.Run, profile.Centre.x, profile.Centre.y, out float bed) ||
-                    !TryGround(owners, chosen.Run, left.x, left.y, out float leftY) ||
-                    !TryGround(owners, chosen.Run, right.x, right.y, out float rightY)) return false;
-                float relief = Mathf.Min(leftY, rightY) - bed;
-                validity = RiverChannelValidity.NoTrench;
-                bool hasMeasuredCut = chosen.Snapshot.TryRelief(profile.Centre.x, profile.Centre.y, out float survivingCut); // UC-T03-10: guard-raised trenches retain their actual relief.
-                if (relief <= 1e-4f || (hasMeasuredCut ? !RiverChannelSnapshot.Finite(survivingCut) || survivingCut <= 1e-4f : bed >= profile.ReferenceY - 1e-4f)) return false;
-                float surface = bed + 0.75f * Mathf.Min(relief, profile.Depth);
-                if (RiverChannelSnapshot.Finite(profile.FixedSurface))
-                {
-                    validity = RiverChannelValidity.OutletLevelMismatch; // UC-T03-09: authoritative lake levels require actual native clearance.
-                    if (profile.FixedSurface <= bed || profile.FixedSurface > Mathf.Min(leftY, rightY) + 1e-4f) return false;
-                    surface = profile.FixedSurface;
-                }
-                sample = new RiverChannelSample(chosen.Run, chosen.Snapshot.GroundVersion, profile.Reach, new Vector3(profile.Centre.x, bed, profile.Centre.y),
-                    new Vector3(left.x, leftY, left.y), new Vector3(right.x, rightY, right.y), profile.Direction,
-                    profile.Width, surface, profile.SignedDistance);
-                validity = RiverChannelValidity.Valid; return true;
+                left = profile.Centre + normal * profile.Width;
+                right = profile.Centre - normal * profile.Width;
+                // UC repair 37: select the entire cross-section under one registry lock.
+                // Sampling these immutable records can then proceed independently of publication.
+                centreGround = SelectGround(owners, profile.Centre.x, profile.Centre.y, chosen.Run.Revision);
+                leftGround = SelectGround(owners, left.x, left.y, chosen.Run.Revision);
+                rightGround = SelectGround(owners, right.x, right.y, chosen.Run.Revision);
             }
+            validity = RiverChannelValidity.MissingGround;
+            if (centreGround == null || !centreGround.TryGround(profile.Centre.x, profile.Centre.y, out float bed) ||
+                leftGround == null || !leftGround.TryGround(left.x, left.y, out float leftY) ||
+                rightGround == null || !rightGround.TryGround(right.x, right.y, out float rightY)) return false;
+            float relief = Mathf.Min(leftY, rightY) - bed;
+            validity = RiverChannelValidity.NoTrench;
+            bool hasMeasuredCut = chosen.TryRelief(profile.Centre.x, profile.Centre.y, out float survivingCut); // UC-T03-10: guard-raised trenches retain their actual relief.
+            if (relief <= 1e-4f || (hasMeasuredCut ? !RiverChannelSnapshot.Finite(survivingCut) || survivingCut <= 1e-4f : bed >= profile.ReferenceY - 1e-4f)) return false;
+            float surface = bed + 0.75f * Mathf.Min(relief, profile.Depth);
+            if (RiverChannelSnapshot.Finite(profile.FixedSurface))
+            {
+                validity = RiverChannelValidity.OutletLevelMismatch; // UC-T03-09: authoritative lake levels require actual native clearance.
+                if (profile.FixedSurface <= bed || profile.FixedSurface > Mathf.Min(leftY, rightY) + 1e-4f) return false;
+                surface = profile.FixedSurface;
+            }
+            sample = new RiverChannelSample(chosen.Run, chosen.GroundVersion, profile.Reach, new Vector3(profile.Centre.x, bed, profile.Centre.y),
+                new Vector3(left.x, leftY, left.y), new Vector3(right.x, rightY, right.y), profile.Direction,
+                profile.Width, surface, profile.SignedDistance);
+            validity = RiverChannelValidity.Valid; return true;
         }
 
-        // UC-T03-09: adjacent accepted cells supply bank samples only for the same revision, never pending/older ground.
-        private static bool TryGround(Dictionary<string, OwnedChannels> owners, GenerationRunId run, float x, float z, out float y)
+        // UC repair 37: select one authoritative owner before sampling, so an overlapping
+        // cell cannot fill its hole. Adjacent bank samples require the exact accepted revision.
+        private static RiverChannelSnapshot SelectGround(Dictionary<string, OwnedChannels> owners, float x, float z, long requiredRevision)
         {
-            y = 0; string chosenKey = null; RiverChannelSnapshot chosen = null;
+            string chosenKey = null; RiverChannelSnapshot chosen = null;
             foreach (var pair in owners)
-                if (pair.Value.Run.Equals(run) && pair.Value.Snapshot != null && pair.Value.Snapshot.Covers(x, z) &&
-                    (chosenKey == null || string.CompareOrdinal(pair.Key, chosenKey) < 0))
+                if (pair.Value.Snapshot != null && pair.Value.Snapshot.Covers(x, z) &&
+                    (requiredRevision <= 0 || pair.Value.Run.Revision == requiredRevision) &&
+                    (chosen == null || pair.Value.Run.Revision > chosen.Run.Revision ||
+                    (pair.Value.Run.Revision == chosen.Run.Revision && string.CompareOrdinal(pair.Key, chosenKey) < 0)))
                 { chosen = pair.Value.Snapshot; chosenKey = pair.Key; }
-            // UC-T03-10: select the surface owner before sampling; another overlapping cell cannot fill its native hole.
-            return chosen != null && chosen.TryGround(x, z, out y);
+            return chosen;
         }
 
         internal static bool HasCommittedChannels(GenerationRunId run)
@@ -296,11 +316,7 @@ namespace UniverseCreator.TerrainSystem
             lock (Gate)
             {
                 if (!worlds.TryGetValue(worldId, out var owners)) return false;
-                string chosenKey = null;
-                foreach (var pair in owners) if (pair.Value.Snapshot != null && pair.Value.Snapshot.Covers(worldX, worldZ) &&
-                    (snapshot == null || pair.Value.Run.Revision > snapshot.Run.Revision ||
-                    (pair.Value.Run.Revision == snapshot.Run.Revision && string.CompareOrdinal(pair.Key, chosenKey) < 0)))
-                { snapshot = pair.Value.Snapshot; chosenKey = pair.Key; }
+                snapshot = SelectGround(owners, worldX, worldZ, 0);
                 return snapshot != null;
             }
         }
@@ -322,18 +338,14 @@ namespace UniverseCreator.TerrainSystem
         {
             y = 0; run = default;
             if (!RiverChannelSnapshot.Finite(x) || !RiverChannelSnapshot.Finite(z)) return false;
+            RiverChannelSnapshot chosen;
             lock (Gate)
             {
                 if (!worlds.TryGetValue(world, out var owners)) return false;
-                OwnedChannels chosen = null; string chosenKey = null;
-                foreach (var pair in owners) if (pair.Value.Snapshot != null && pair.Value.Snapshot.Covers(x, z) &&
-                    (requiredRevision <= 0 || pair.Value.Run.Revision == requiredRevision) &&
-                    (chosen == null || pair.Value.Run.Revision > chosen.Run.Revision ||
-                    (pair.Value.Run.Revision == chosen.Run.Revision && string.CompareOrdinal(pair.Key, chosenKey) < 0)))
-                { chosen = pair.Value; chosenKey = pair.Key; }
-                if (chosen == null || !chosen.Snapshot.TryGround(x, z, out y)) return false;
-                run = chosen.Run; return true;
+                chosen = SelectGround(owners, x, z, requiredRevision);
             }
+            if (chosen == null || !chosen.TryGround(x, z, out y)) return false;
+            run = chosen.Run; return true;
         }
 
         /// <summary>UC-T03-09: withdraws a runtime cell's channel and ground metadata, releasing its commit pin.</summary>
@@ -343,6 +355,35 @@ namespace UniverseCreator.TerrainSystem
         {
             if (world != null && !string.IsNullOrEmpty(ownerId)) Withdraw(world.GenerationScheduler.CurrentRun.WorldId, ownerId);
         }
+
+#if UNITY_EDITOR
+        // Task 37: the archive's exact owner and run witness prevents a late write from changing restored ground.
+        internal static bool UpdateArchiveGround(UniverseCreatorObject world, GenerationRunId run, string ownerId, float[,] replacement = null)
+        {
+            GraphExecutionGuard.RequireMainThread("Archived ground publication");
+            if (ownerId == null) return true;
+            OwnedChannels previous;
+            lock (Gate)
+            {
+                if (!worlds.TryGetValue(run.WorldId, out var owners) || !owners.TryGetValue(ownerId, out previous) ||
+                    !previous.Run.Equals(run) || previous.Snapshot == null) return false;
+            }
+            if (replacement == null && previous.Snapshot.IsArchiveGround) return true;
+            long replacementBytes = (replacement?.LongLength ?? 0) * 5;
+            using var scratch = world.ProductMemory.Reserve(previous.Snapshot.ArchiveGridBytes + previous.Snapshot.ArchivePackingHeadroom + replacementBytes);
+            var snapshot = replacement == null ? previous.Snapshot.CompactArchiveGround() : previous.Snapshot.WithArchivedHeights(replacement);
+            var memory = GraphPublicationCommit.PrepareGround(world, previous.Channels, snapshot.ArchiveGridBytes);
+            lock (Gate)
+            {
+                if (!worlds.TryGetValue(run.WorldId, out var owners) || !owners.TryGetValue(ownerId, out var current) ||
+                    !ReferenceEquals(previous, current)) { memory.Dispose(); return false; }
+                owners[ownerId] = new OwnedChannels { Run = run, Bounds = snapshot.Bounds, Channels = previous.Channels, Snapshot = snapshot, Memory = memory };
+                if (replacement != null) groundVersions[run.WorldId] = ++groundVersion;
+                previous.Memory?.Dispose();
+                return true;
+            }
+        }
+#endif
 
         // UC-T03-10: synchronous seam/re-cut paths change already accepted native terrain, without a new graph solve.
         // Replace only the exact accepted owner witness. On allocation/capture failure withdraw it and propagate the error;
@@ -360,8 +401,16 @@ namespace UniverseCreator.TerrainSystem
             ProductMemoryBudget.Lease memory = null; bool accepted = false;
             try
             {
+#if UNITY_EDITOR
+                using var scratch = previous.Snapshot.IsArchiveGround ? world.ProductMemory.Reserve(previous.Snapshot.ArchiveGridBytes +
+                    previous.Snapshot.ArchivePackingHeadroom + heights.LongLength * 5) : null;
+                if (!previous.Snapshot.IsArchiveGround)
+#endif
                 memory = previous.Snapshot.ReserveGroundMemory(world, heights); // UC repair 30: shared channels are pinned once by identity, not recharged per cell refresh.
                 var snapshot = previous.Snapshot.WithGround(heights, native.GetHoles(0, 0, native.holesResolution, native.holesResolution));
+#if UNITY_EDITOR
+                if (snapshot.IsArchiveGround) memory = GraphPublicationCommit.PrepareGround(world, previous.Channels, snapshot.ArchiveGridBytes);
+#endif
                 lock (Gate)
                 {
                     if (!worlds.TryGetValue(run.WorldId, out var owners) || !owners.TryGetValue(ownerId, out var current) || !ReferenceEquals(current, previous)) return false;

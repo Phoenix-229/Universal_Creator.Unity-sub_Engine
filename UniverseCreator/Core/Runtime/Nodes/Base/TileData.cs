@@ -118,11 +118,17 @@ namespace UniverseCreator.Nodes
         private GraphEvaluator evaluator;
         // UC-T01-06: a published tile keeps lazy input pulls valid after its worker finishes.
         private GenerationSnapshot.Lease generationLease;
+#if UNITY_EDITOR && UNITY_EDITOR_WIN
+        internal ThermalErosionNative.Session nativeThermal;
+#endif
 
         internal void RetainGenerationInputs(GenerationSnapshot snapshot)
         {
             if (generationLease != null) throw new InvalidOperationException("Tile already owns generation inputs.");
             generationLease = snapshot.Acquire();
+#if UNITY_EDITOR && UNITY_EDITOR_WIN
+            nativeThermal = snapshot.Settings.nativeThermal;
+#endif
         }
 
         /// <summary>UC-T01-06: releases copied graph inputs after the tile's final application/consumer.</summary>

@@ -24,6 +24,9 @@ namespace UniverseCreator.Nodes
         {
             AttachMemoryView(view); view.AssignRun(RunId); view.metrics = metrics;
             view.worldGraphGround = worldGraphGround; view.drainageCache = drainageCache; view.ecology = ecology;
+#if UNITY_EDITOR && UNITY_EDITOR_WIN
+            view.nativeThermal = nativeThermal;
+#endif
             view.SetFullWorld(fullWorldPos, fullWorldSize);
             view.functionCaller = functionCaller; view.functionParent = functionParent;
         }

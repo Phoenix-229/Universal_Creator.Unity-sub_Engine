@@ -533,6 +533,52 @@ namespace UniverseCreator.TerrainSystem
         private static readonly Dictionary<int, DescribedLayerCache> describedLayers =
             new Dictionary<int, DescribedLayerCache>();
 
+#if UNITY_EDITOR
+        [System.Serializable]
+        internal struct ArchivedLayerRecipe
+        {
+            [SerializeField] internal LayerSource Source;
+            [SerializeField] internal SplatLayerTexture Descriptor;
+            [SerializeField] internal bool HasAlbedo, HasNormal, HasOcclusion;
+
+            internal enum LayerSource { Unrecognized, Fallback, Autofill, Described }
+        }
+
+        private sealed class GeneratedLayerRecipe { internal ArchivedLayerRecipe Value; }
+        // Another world can replace the channel cache before this terrain is archived.
+        // Track the recipe by its actual layer without extending that layer's lifetime.
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<TerrainLayer, GeneratedLayerRecipe> generatedLayerRecipes = new();
+
+        internal static ArchivedLayerRecipe GetArchivedLayerRecipe(TerrainLayer layer, int index)
+        {
+            if (layer == null) return default;
+            if (layer == fallbackLayer) return new ArchivedLayerRecipe { Source = ArchivedLayerRecipe.LayerSource.Fallback };
+            if (index < autofillLayers.Count && layer == autofillLayers[index])
+                return new ArchivedLayerRecipe { Source = ArchivedLayerRecipe.LayerSource.Autofill };
+            return generatedLayerRecipes.TryGetValue(layer, out var tracked) ? tracked.Value : default;
+        }
+
+        internal static TerrainLayer RestoreArchivedLayer(ArchivedLayerRecipe recipe, int index)
+        {
+            switch (recipe.Source)
+            {
+                case ArchivedLayerRecipe.LayerSource.Fallback:
+                    EnsureFallbackLayer();
+                    return fallbackLayer;
+                case ArchivedLayerRecipe.LayerSource.Autofill:
+                    return AutofillLayer(index);
+                case ArchivedLayerRecipe.LayerSource.Described:
+                    var descriptor = recipe.Descriptor;
+                    if (recipe.HasAlbedo != (descriptor.albedo != null) || recipe.HasNormal != (descriptor.normal != null) ||
+                        recipe.HasOcclusion != (descriptor.ao != null))
+                        throw new System.IO.InvalidDataException("The saved terrain layer " + index + " is missing a source texture.");
+                    return DescribedLayer(index, descriptor);
+                default:
+                    throw new System.IO.InvalidDataException("The saved terrain layer " + index + " is missing its asset or generated layer recipe.");
+            }
+        }
+#endif
+
         // Flat single-colour textures keyed by quantised colour, so a snow-white stand-in
         // is built once and shared by every channel and chunk that needs that colour.
         private static readonly Dictionary<int, Texture2D> flatTintTextures =
@@ -603,6 +649,13 @@ namespace UniverseCreator.TerrainSystem
             float tileZ = d.tileSizeMetres.y > 0.01f ? d.tileSizeMetres.y : tileX;
             layer.tileSize = new Vector2(tileX, tileZ);
 
+#if UNITY_EDITOR
+            generatedLayerRecipes.Add(layer, new GeneratedLayerRecipe { Value = new ArchivedLayerRecipe
+            {
+                Source = ArchivedLayerRecipe.LayerSource.Described, Descriptor = d,
+                HasAlbedo = d.albedo != null, HasNormal = d.normal != null, HasOcclusion = d.ao != null
+            }});
+#endif
             describedLayers[index] = new DescribedLayerCache { desc = d, layer = layer };
             return layer;
         }

@@ -149,6 +149,50 @@ namespace UniverseCreator
             return dir;
         }
 
+        // Task 37: choose the lowest eligible ground before comparing grades.
+        // A short drop down the side of a valley can be steeper than the diagonal to its floor.
+        internal static int[] RiverFlowDirection(float[] ground, float[] filled, int[] existing, bool[] water,
+            int resX, int resZ, float cellX, float cellZ, System.Func<bool> isCancelled)
+        {
+            int[] changed = null;
+            float inverseX = 1f / cellX, inverseZ = 1f / cellZ;
+            float inverseDiagonal = 1f / Mathf.Sqrt(cellX * cellX + cellZ * cellZ);
+            for (int z = 0; z < resZ; z++)
+            {
+                if ((z & 31) == 0 && isCancelled != null && isCancelled()) return existing;
+                for (int x = 0; x < resX; x++)
+                {
+                    int i = z * resX + x;
+                    if (water[i]) continue; // Retain standing-water directions for the lake-spill solver.
+                    int best = -1;
+                    float bestGround = float.PositiveInfinity, bestGrade = 0f, bestFlatGrade = 0f;
+                    for (int n = 0; n < 8; n++)
+                    {
+                        int nx = x + NX[n], nz = z + NZ[n];
+                        if (nx < 0 || nz < 0 || nx >= resX || nz >= resZ) continue;
+                        int next = nz * resX + nx;
+                        float drop = ground[i] - ground[next], fillDrop = filled[i] - filled[next];
+                        // Every edge descends in the pair (filled height, ground height).
+                        if (drop < 0f || fillDrop < 0f || (drop == 0f && fillDrop == 0f)) continue;
+                        float inverseRun = NX[n] == 0 ? inverseZ : NZ[n] == 0 ? inverseX : inverseDiagonal;
+                        float grade = drop * inverseRun, flatGrade = fillDrop * inverseRun;
+                        if (ground[next] < bestGround || (ground[next] == bestGround &&
+                            (grade > bestGrade || (grade == bestGrade && flatGrade > bestFlatGrade))))
+                        {
+                            best = n;
+                            bestGround = ground[next];
+                            bestGrade = grade;
+                            bestFlatGrade = flatGrade;
+                        }
+                    }
+                    if (best == existing[i]) continue;
+                    if (changed == null) changed = (int[])existing.Clone();
+                    changed[i] = best;
+                }
+            }
+            return changed ?? existing;
+        }
+
         /// <summary>
         /// Flow accumulation by topological order: every pixel starts with its own
         /// rain and pushes its total to its downstream neighbour once all upstream

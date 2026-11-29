@@ -55,6 +55,22 @@ namespace UniverseCreator.TerrainSystem.Lighting
         // moonless value still maps to a finite, very dark exposure.
         private const float MinKeyLux = 1e-4f;
 
+        // Task 37: bound automatic gain at a dim moonlit reference so the physical starlight floor stays dark on screen.
+        internal const float MinimumAutomaticMeterLux = 0.05f;
+
+        /// <summary>Meters the displayed diffuse sky and generated horizontal beams together, above the authored night floor.</summary>
+        /// <param name="diffuseRadiance">Finite linear RGB radiance per unit albedo from the retained upward-facing SH, in cd/m².</param>
+        /// <param name="directHorizontalLux">Finite nonnegative sum of cloud/phase/horizon-weighted horizontal beam illuminance, in lux.</param>
+        /// <param name="nightFloorLux">Finite nonnegative authored minimum illuminance in lux; zero retains physical starlight.</param>
+        /// <returns>Incident illuminance in lux for EV100 metering; surface albedo is neither changed nor included in the meter.</returns>
+        internal static float DisplayedSceneIlluminanceLux(Color diffuseRadiance, float directHorizontalLux, float nightFloorLux)
+        {
+            // UC repair 36: SH returns Lambertian diffuse radiance; undo its 1/pi before combining with beam lux.
+            float skyLux = Mathf.PI * (0.2126f * Mathf.Max(0, diffuseRadiance.r) +
+                0.7152f * Mathf.Max(0, diffuseRadiance.g) + 0.0722f * Mathf.Max(0, diffuseRadiance.b));
+            return Mathf.Max(skyLux + Mathf.Max(0, directHorizontalLux), NightFloor.Apply(LightingConstants.StarlightLux, nightFloorLux));
+        }
+
         /// <summary>
         /// Exposure value at ISO 100 for a horizontal illuminance, from
         /// EV100 = log2(E * S / C). Noon ~15, overcast ~12, full moon ~-3.

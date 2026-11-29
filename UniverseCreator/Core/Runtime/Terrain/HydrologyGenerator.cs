@@ -3,6 +3,7 @@ using UniverseCreator.Nodes;
 using UniverseCreator.Nodes.Creators;
 using UniverseCreator.Nodes.Modifiers;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 
 namespace UniverseCreator.TerrainSystem
 {
@@ -13,6 +14,8 @@ namespace UniverseCreator.TerrainSystem
         // there is a single copy of the "which terrain owns this point" logic. This lives
         // here (not in any river file) because it is shared, neutral water math.
         public delegate float GroundSampler(float worldX, float worldZ);
+
+        private delegate Task GroundRaster(float[] heights, int width, int depth, Vector2 first, Vector2 pitch);
 
         // The "nothing to build - targets already met" line is genuine the first time
         // it explains why a Generate produced no water, but the edit-mode chunk driver
@@ -35,7 +38,27 @@ namespace UniverseCreator.TerrainSystem
         // digs and reconcile the beach only when the water is all standing. Every
         // early-out fires it too, so those follow-on steps always run.
         public static void GenerateFromNode(UniverseCreatorObject uc, HydrologyNode node,
-                                            System.Action onComplete = null)
+                                            System.Action onComplete = null) => GenerateFromNode(uc, node, null, onComplete);
+
+        internal static void GenerateFromNode(UniverseCreatorObject uc, HydrologyNode node,
+            LakeDistributionReport graphLakes, System.Action onComplete)
+        {
+#if UNITY_EDITOR
+            var chunks = uc != null && onComplete != null ? uc.Chunks : null;
+            if (chunks != null && chunks.TryGetArchiveSettlementBounds(out Bounds bounds))
+            {
+                chunks.StartArchiveWaterStep(() => GenerateFromNodeAsync(uc, node, graphLakes, onComplete,
+                    bounds, chunks.FillArchivedGroundRasterAsync));
+                return;
+            }
+#endif
+            GenerateFromNodeAsync(uc, node, graphLakes, onComplete, default, null).GetAwaiter().GetResult();
+        }
+
+        // Only the archive reader yields. Direct native callers still observe
+        // the complete result before returning when no callback is supplied.
+        private static async Task GenerateFromNodeAsync(UniverseCreatorObject uc, HydrologyNode node,
+            LakeDistributionReport graphLakes, System.Action onComplete, Bounds bounds, GroundRaster raster)
         {
             if (uc == null || node == null) { if (onComplete != null) onComplete(); return; }
 
@@ -94,15 +117,70 @@ namespace UniverseCreator.TerrainSystem
                     // reconciled here, so they are not counted. A lake is still gathered
                     // so a hand-placed river can end in it, and the procedural lake set is
                     // gathered so the spawner can reconcile its own lake count.
-                    if (body.kind == WaterBodyKind.Lake) allLakes.Add(body);
-                    if (body.shape == UCWaterBody.ShapeMode.Polygon && IsGeneratedLakeName(child.name))
-                        proceduralLakes.Add(body);
+                    if (body.kind == WaterBodyKind.Lake)
+                    {
+                        allLakes.Add(body);
+                        if (body.shape == UCWaterBody.ShapeMode.Polygon && IsGeneratedLakeName(child.name))
+                            proceduralLakes.Add(body);
+                    }
                 }
             }
 
             // UC-T03-08: explicit counts override density; eligible real basins, never a raised
             // spill elevation, limit the achieved count. Defaults retain legacy chunk coverage.
             int desiredLakes = distribution.TargetCount;
+            // Task 37: a completed selection can deliberately leave all basins dry.
+            // Existing unpinned lakes must obey that selection on a later rebuild.
+            var graphBasins = graphLakes?.Basins;
+            if (graphBasins != null) desiredLakes = Mathf.Min(desiredLakes, graphBasins.Length);
+
+            HashSet<UCWaterBody> retiringLakes = null;
+            void RetireLakeAt(int index)
+            {
+                UCWaterBody lake = proceduralLakes[index];
+                proceduralLakes.RemoveAt(index);
+                if (Application.isPlaying)
+                {
+                    // Destroy is deferred in Play mode. The old shore cannot block its replacement.
+                    (retiringLakes ??= new HashSet<UCWaterBody>()).Add(lake);
+                    lake.gameObject.SetActive(false);
+                }
+                DestroyGeneratedBody(lake);
+            }
+
+            // Task 37: a changed set of basins can have the same count. Match the
+            // accepted basin in root space so a nudged lake still follows Hold Placement.
+            Vector3 BasinLocal(LakeDistributionReport.Basin basin) => waterRoot.InverseTransformPoint(
+                new Vector3(basin.Floor.x, basin.SpillMetres, basin.Floor.z));
+            if (graphBasins != null && proceduralLakes.Count > 0)
+            {
+                var acceptedBasins = new HashSet<Vector3>();
+                foreach (var basin in graphBasins) acceptedBasins.Add(BasinLocal(basin));
+                for (int i = proceduralLakes.Count - 1; i >= 0; i--)
+                {
+                    var lake = proceduralLakes[i];
+                    if (lake.placementSaved) continue;
+                    if (lake.hasGeneratedLakeBasin)
+                    {
+                        if (acceptedBasins.Remove(lake.generatedLakeBasinLocal)) continue;
+                    }
+                    else
+                    {
+                        // Upgrade an older lake whose centre and spill still match the graph.
+                        Vector3 position = lake.transform.position;
+                        position.y = lake.SurfaceWorldY();
+                        int match = System.Array.FindIndex(graphBasins, basin =>
+                            (new Vector3(basin.Floor.x, basin.SpillMetres, basin.Floor.z) - position).sqrMagnitude < 0.0004f);
+                        if (match >= 0 && acceptedBasins.Remove(BasinLocal(graphBasins[match])))
+                        {
+                            lake.generatedLakeBasinLocal = BasinLocal(graphBasins[match]);
+                            lake.hasGeneratedLakeBasin = true;
+                            continue;
+                        }
+                    }
+                    RetireLakeAt(i);
+                }
+            }
 
             // Lake outlet rivers are no longer spawned here: rivers are placed by hand.
             // A lake that physically overflows is still shown to the author by the River
@@ -123,8 +201,7 @@ namespace UniverseCreator.TerrainSystem
                     UCWaterBody extra = proceduralLakes[i];
                     if (extra == null) { proceduralLakes.RemoveAt(i); continue; }
                     if (extra.placementSaved) continue;   // pinned by Save Placement - keep
-                    proceduralLakes.RemoveAt(i);
-                    DestroyGeneratedBody(extra);
+                    RetireLakeAt(i);
                     removable--;
                 }
             }
@@ -145,7 +222,8 @@ namespace UniverseCreator.TerrainSystem
             // UC river repair: snapshot occupied shores once; retries and this pass's new lakes share the same exclusion set.
             var occupiedLakes = new List<(Vector2[] ring, Bounds bounds)>();
             foreach (var body in waterRoot.GetComponentsInChildren<UCWaterBody>(true))
-                if (body != null && (body.kind == WaterBodyKind.Lake || body.kind == WaterBodyKind.Pool || body.kind == WaterBodyKind.Swamp) &&
+                if (body != null && retiringLakes?.Contains(body) != true &&
+                    (body.kind == WaterBodyKind.Lake || body.kind == WaterBodyKind.Pool || body.kind == WaterBodyKind.Swamp) &&
                     body.TryGetWorldFootprint(out Vector2[] ring, out Bounds plan)) occupiedLakes.Add((ring, plan));
 
             // --- Ocean reconcile (T10) ---
@@ -192,42 +270,32 @@ namespace UniverseCreator.TerrainSystem
                 return;
             }
 
-            Terrain[] allTerrains = Terrain.activeTerrains;
-            if (allTerrains == null || allTerrains.Length == 0)
+            GroundSampler ground = null;
+            if (raster == null)
             {
-                Debug.LogWarning($"[UC Hydrology] node {node.id}: no active Terrain in the scene, so "
-                                 + "there is no ground to read heights from and no water was built. "
-                                 + "Generate the terrain first.");
-                if (onComplete != null) onComplete();
-                return;
-            }
+                // Unity can list active Terrain components with missing data. A
+                // second world's ground cannot change this world's basin bounds.
+                Terrain[] allTerrains = Terrain.activeTerrains;
+                var valid = new List<Terrain>(allTerrains?.Length ?? 0);
+                if (allTerrains != null)
+                    foreach (var terrain in allTerrains)
+                        if (terrain != null && terrain.terrainData != null &&
+                            terrain.GetComponentInParent<UniverseCreatorObject>(true) == uc)
+                            valid.Add(terrain);
 
-            // Terrain.activeTerrains returns a Terrain even when its terrainData asset is
-            // null - a real editor state after a data asset is deleted, or a Terrain added
-            // without data. Reading terrainData.size on one of those throws, and it is the
-            // kind of scene state the synthetic self-test never produces, so it surfaces
-            // only in the editor as an unexplained "hydrology node" error. Filter them out
-            // once here, and every consumer below (bounds, GetHeightAt) sees only real ground.
-            List<Terrain> valid = new List<Terrain>(allTerrains.Length);
-            for (int ti = 0; ti < allTerrains.Length; ti++)
-                if (allTerrains[ti] != null && allTerrains[ti].terrainData != null &&
-                    allTerrains[ti].GetComponentInParent<UniverseCreatorObject>(true) == uc)
-                    valid.Add(allTerrains[ti]); // UC-T08-15: match water fitting's ownership; a second world cannot change basin bounds or heights.
+                if (valid.Count == 0)
+                {
+                    Debug.LogWarning($"[UC Hydrology] node {node.id}: no active Terrain with Terrain Data belongs "
+                                     + "to this world. Generate its terrain first; another world's ground cannot be used.");
+                    onComplete?.Invoke();
+                    return;
+                }
 
-            if (valid.Count == 0)
-            {
-                Debug.LogWarning($"[UC Hydrology] node {node.id}: no active Terrain with Terrain Data belongs "
-                                 + "to this world. Generate its terrain first; another world's ground cannot be used.");
-                if (onComplete != null) onComplete();
-                return;
-            }
-
-            Terrain[] terrains = valid.ToArray();
-
-            Bounds bounds = new Bounds(terrains[0].transform.position + terrains[0].terrainData.size / 2f, terrains[0].terrainData.size);
-            foreach (var t in terrains)
-            {
-                bounds.Encapsulate(new Bounds(t.transform.position + t.terrainData.size / 2f, t.terrainData.size));
+                Terrain[] terrains = valid.ToArray();
+                bounds = new Bounds(terrains[0].transform.position + terrains[0].terrainData.size / 2f, terrains[0].terrainData.size);
+                foreach (var terrain in terrains)
+                    bounds.Encapsulate(new Bounds(terrain.transform.position + terrain.terrainData.size / 2f, terrain.terrainData.size));
+                ground = (x, z) => GetHeightAt(terrains, x, z);
             }
 
             // --- ONE sea level for the whole generate (T17) ---
@@ -259,28 +327,13 @@ namespace UniverseCreator.TerrainSystem
                 ? seaBody.transform.position.y + seaBody.surfaceOffsetMetres
                 : uc.transform.position.y + Mathf.Clamp01(node.seaLevel) * uc.maxHeightMeters;
 
-            // GetHeightAt stays the single terrain sampler, and every consumer below -
-            // the lake contour, the drainage solve, the valley fit - is handed this one
-            // delegate rather than a Terrain array, so there is no second copy of the
-            // "which terrain owns this point" logic.
-            GroundSampler ground = delegate (float x, float z)
-            {
-                return GetHeightAt(terrains, x, z);
-            };
-
-            // Place lakes in genuine low basins by real-world math - not the lowest
-            // chunk centre, and never a random point: SelectLakeBasins ranks enclosed,
-            // low-lying bowls (ground that sits below the terrain around it on most
-            // bearings, where water actually collects) and spreads the picks into
-            // distinct basins so lakes do not clump in one valley. (T22.F/G)
-            //
-            // More candidates than lakes are asked for, because a candidate is only a
-            // lake once its basin is shown to hold at least MinLakeAreaSquareMetres of
-            // water: a dimple that holds a puddle is skipped and the next basin down the
-            // list is tried, rather than a 4 m^2 pond being called a lake.
-            float chunkSize = uc.GetChunkSize();
-            List<Vector3> lakeCenters = SelectLakeBasins(terrains, bounds, uc, chunkSize,
-                                                         lakesToSpawn * 4);
+            // The coarse scan nominates closed depressions. Native contour, depth and
+            // area checks can still reject them, so allow several candidates per lake.
+            List<Vector3> lakeCenters = graphBasins == null
+                ? await SelectLakeBasinsAsync(ground, raster, bounds, lakesToSpawn * 4)
+                : new List<Vector3>(graphBasins.Length);
+            if (graphBasins != null)
+                foreach (var basin in graphBasins) lakeCenters.Add(basin.Floor);
 
             // THE DEPTH THE LAKE MASK REJECTS AT, CONVERTED TO METRES ONCE
             // node.minLakeDepth is a fraction of world height, because the mask works in
@@ -302,11 +355,15 @@ namespace UniverseCreator.TerrainSystem
             if (lakesToSpawn > 0 && (node.generateOcean || seaBody != null))
             {
                 var coastHeights = new float[formationCoastResolution * formationCoastResolution];
-                for (int z = 0; z < formationCoastResolution; z++)
-                    for (int x = 0; x < formationCoastResolution; x++)
-                        coastHeights[z * formationCoastResolution + x] = ground(
-                            Mathf.Min(bounds.max.x - 0.001f, bounds.min.x + x * coastPitchX),
-                            Mathf.Min(bounds.max.z - 0.001f, bounds.min.z + z * coastPitchZ));
+                if (raster != null)
+                    await raster(coastHeights, formationCoastResolution, formationCoastResolution,
+                        new Vector2(bounds.min.x, bounds.min.z), new Vector2(coastPitchX, coastPitchZ));
+                else
+                    for (int z = 0; z < formationCoastResolution; z++)
+                        for (int x = 0; x < formationCoastResolution; x++)
+                            coastHeights[z * formationCoastResolution + x] = ground(
+                                Mathf.Min(bounds.max.x - 0.001f, bounds.min.x + x * coastPitchX),
+                                Mathf.Min(bounds.max.z - 0.001f, bounds.min.z + z * coastPitchZ));
                 bool[] connectedOcean = SeaLevelFloor.FloodOceanFromEdges(coastHeights,
                     formationCoastResolution, formationCoastResolution, seaLevelMetres);
                 coastDistances = CoastalShelf.ChamferDistanceToOcean(connectedOcean,
@@ -320,6 +377,7 @@ namespace UniverseCreator.TerrainSystem
             // looking for a code fault when the world genuinely had no basin deep
             // enough - the reason is the answer, so it is what gets printed.
             int lakeNoContour = 0;
+            string firstGraphContourFailure = null;
             int lakeTooSmall = 0;
             int lakeTooLarge = 0; // UC-T03-08: optional upper area bounds preserve huge dry regions.
             int lakeTooShallow = 0;
@@ -378,7 +436,7 @@ namespace UniverseCreator.TerrainSystem
                 ocean.transform.position = new Vector3(bounds.center.x,
                                                        seaLevel - ocean.surfaceOffsetMetres,
                                                        bounds.center.z);
-                ocean.Rebuild();
+                await RebuildGeneratedBody(ocean);
                 ReportIfDry(ocean, oceanGo.name);
                 bodyLines.Add("    " + oceanGo.name + " - ocean, surface "
                               + ocean.SurfaceWorldY().ToString("0.##") + " m");
@@ -392,9 +450,16 @@ namespace UniverseCreator.TerrainSystem
             // three `continue`s is a `return` here. One basin, one whole lake, one
             // Rebuild - the lake is never itself split into chunks; only WHEN each is
             // built is spread out.
-            System.Action<int> TrySpawnLakeAt = delegate (int i)
+            float[] archiveSeedHeight = raster == null ? null : new float[1];
+            async Task TrySpawnLakeAt(int i)
             {
                 Vector3 centerPoint = lakeCenters[i];
+                if (raster != null)
+                {
+                    await raster(archiveSeedHeight, 1, 1, new Vector2(centerPoint.x, centerPoint.z), Vector2.one);
+                    centerPoint.y = archiveSeedHeight[0];
+                }
+                else centerPoint.y = ground(centerPoint.x, centerPoint.z);
 
                 // --- Size and shape from the basin, not from Random (T19's lake half) ---
                 // The outline is the edge of the water the basin actually holds: the level
@@ -404,12 +469,18 @@ namespace UniverseCreator.TerrainSystem
                 // which is why no two lakes in a world come out alike. It replaces
                 // Random.Range(30..150) as a radius, and then a single area target that
                 // made every lake the same size.
-                float fillLevel;
-                float lakeArea;
-                Polyline outline = SolveLakeContour(ground, bounds, centerPoint,
-                                                    out fillLevel, out lakeArea);
+                float? graphSpill = graphBasins == null ? null : graphBasins[i].SpillMetres;
+                float searchHalfExtent = graphBasins == null ? 0f : graphBasins[i].SearchHalfExtent;
+                var (outline, fillLevel, lakeArea, contourFailure) = await SolveLakeContourAsync(
+                    ground, raster, bounds, centerPoint, graphSpill, searchHalfExtent);
 
-                if (outline == null) { lakeNoContour++; return; }
+                if (outline == null)
+                {
+                    lakeNoContour++;
+                    if (graphSpill.HasValue && firstGraphContourFailure == null)
+                        firstGraphContourFailure = $"{centerPoint.x:0.##}, {centerPoint.z:0.##} m at graph spill {graphSpill.Value:0.###} m: {contourFailure}";
+                    return;
+                }
                 if (lakeArea < distribution.MinimumAreaM2) { lakeTooSmall++; return; }
                 if (lakeArea > distribution.MaximumAreaM2) { lakeTooLarge++; return; } // UC-T03-08.
 
@@ -451,6 +522,12 @@ namespace UniverseCreator.TerrainSystem
                 // lake the user nudged is not refit from scratch (see T16).
                 lake.onRegenerate = UCWaterBody.ProceduralResponse.HoldPlacement;
 
+                if (graphBasins != null)
+                {
+                    lake.generatedLakeBasinLocal = BasinLocal(graphBasins[i]);
+                    lake.hasGeneratedLakeBasin = true;
+                }
+
                 lake.outline = outline;
 
                 // UC-T08-15: keep the solved contour and its containment level; only the bed formation is selected.
@@ -481,7 +558,7 @@ namespace UniverseCreator.TerrainSystem
                 lakeGo.transform.position = new Vector3(centerPoint.x,
                                                         fillLevel - lake.surfaceOffsetMetres,
                                                         centerPoint.z);
-                lake.Rebuild();
+                await RebuildGeneratedBody(lake);
                 ReportIfDry(lake, lakeGo.name);
 
                 // Into the same one list the rivers read, so a lake spawned this pass is
@@ -496,7 +573,16 @@ namespace UniverseCreator.TerrainSystem
                               + lake.SurfaceWorldY().ToString("0.##") + " m, "
                               + Mathf.RoundToInt(lakeArea) + " m^2, "
                               + (fillLevel - centerPoint.y).ToString("0.##") + " m deep, formation " + lake.lakeFormation);
-            };
+            }
+
+            Task RebuildGeneratedBody(UCWaterBody body)
+            {
+#if UNITY_EDITOR
+                if (raster != null) return body.RebuildArchivedLevelBodyAsync(uc.Chunks, rebuildDig: true);
+#endif
+                body.Rebuild();
+                return Task.CompletedTask;
+            }
 
             // Spawn the lakes. Two paths, one lake-builder:
             //  - Synchronous (onComplete == null): the self-test and any direct caller
@@ -515,15 +601,14 @@ namespace UniverseCreator.TerrainSystem
             if (pump == null)
             {
                 for (int i = 0; i < lakeCenters.Count && lakesMade < lakesToSpawn; i++)
-                    TrySpawnLakeAt(i);
+                    await TrySpawnLakeAt(i);
                 EmitReport();
                 if (onComplete != null) onComplete();
             }
             else
             {
                 int cursor = 0;
-                System.Action stepLake = null;
-                stepLake = delegate ()
+                async Task StepLakeAsync()
                 {
                     int madeBefore = lakesMade;
                     // Advance until this pump has built one more lake or the candidates
@@ -533,7 +618,7 @@ namespace UniverseCreator.TerrainSystem
                     while (cursor < lakeCenters.Count && lakesMade < lakesToSpawn
                            && lakesMade == madeBefore)
                     {
-                        TrySpawnLakeAt(cursor);
+                        await TrySpawnLakeAt(cursor);
                         cursor++;
                     }
 
@@ -552,8 +637,22 @@ namespace UniverseCreator.TerrainSystem
                         EmitReport();
                         onComplete();
                     }
-                };
-                stepLake();
+                }
+
+                void stepLake()
+                {
+#if UNITY_EDITOR
+                    if (raster != null)
+                    {
+                        pump.StartArchiveWaterStep(StepLakeAsync);
+                        return;
+                    }
+#endif
+                    StepLakeAsync().GetAwaiter().GetResult();
+                }
+
+                // The initial archive action already owns the settlement slot.
+                await StepLakeAsync();
             }
             return;
 
@@ -579,7 +678,8 @@ namespace UniverseCreator.TerrainSystem
                   .Append(" m world height)").Append('\n');
             report.Append("  lakes      : asked ").Append(lakesToSpawn)
                   .Append(", built ").Append(lakesMade)
-                  .Append(", from ").Append(lakeCenters.Count).Append(" candidate basin(s)")
+                  .Append(", from ").Append(lakeCenters.Count)
+                  .Append(graphBasins != null ? " graph-selected basin(s)" : " terrain-scan candidate basin(s)")
                   .Append('\n');
             report.Append("    target   : ").Append(desiredLakes).Append(", standing ")
                   .Append(proceduralLakes.Count + lakesMade)
@@ -594,6 +694,8 @@ namespace UniverseCreator.TerrainSystem
                   .Append(lakeTooShallow).Append(" under ")
                   .Append(minLakeDepthMetres.ToString("0.##")).Append(" m deep, ")
                   .Append(lakeOccupied).Append(" occupied/overlapping basin(s)").Append('\n');
+            if (firstGraphContourFailure != null)
+                report.Append("    contour  : ").Append(firstGraphContourFailure).Append('\n');
             // Rivers are placed MANUALLY by the author (procedural river placement was
             // removed - it was the one thing this system never did reliably). The spawner
             // now builds only ocean and lakes; the River Mask / carve nodes still guide
@@ -605,10 +707,7 @@ namespace UniverseCreator.TerrainSystem
 
             if (bodyLines.Count == 0)
             {
-                report.Append('\n').Append("  NO WATER BODIES WERE BUILT. The counts above say "
-                              + "which stage stopped: 0 candidate basins means the terrain has no "
-                              + "closed depressions, and 0 planned rivers means no cell reached "
-                              + "the channel-head drainage area.");
+                report.Append('\n').Append("  No new lake or ocean was built. See the candidate and rejection counts above.");
             }
             else
             {
@@ -675,138 +774,60 @@ namespace UniverseCreator.TerrainSystem
         /// </remarks>
         internal const float WidthAreaExponent = 0.4f;
 
-        /// <summary>
-        /// Chooses where lakes go: genuine low basins, by real-world math, never a
-        /// random point. A basin is a local depression - ground that sits below the
-        /// terrain around it on most bearings (an enclosed bowl or a valley floor),
-        /// which is where water actually collects. Candidates are sampled on a grid,
-        /// each scored by how enclosed it is (how many bearings rise above it) and how
-        /// much the surroundings rise, the lowest-lying qualifying basins are taken
-        /// first, and every pick excludes a radius around it so the lakes land in
-        /// distinct basins rather than clustering in one valley.
-        ///
-        /// Falls back to the lowest de-clustered points, and then to the lowest points
-        /// with no spacing, when the terrain is too flat to offer enough basins - so the
-        /// requested count is still placed on featureless ground.
-        /// </summary>
-        private static List<Vector3> SelectLakeBasins(Terrain[] terrains, Bounds bounds,
-                                                      UniverseCreatorObject uc, float chunkSize, int count)
+        /// <summary>Finds settled depressions to seed the native shoreline solver.</summary>
+        private static async ValueTask<List<Vector3>> SelectLakeBasinsAsync(
+            GroundSampler ground, GroundRaster raster, Bounds bounds, int count)
         {
             List<Vector3> chosen = new List<Vector3>();
-            if (count <= 0 || terrains == null || terrains.Length == 0) return chosen;
+            if (count <= 0) return chosen;
 
-            // ~2 samples per chunk side, clamped so a large world's scan stays bounded.
-            int perSide = Mathf.Clamp(uc.chunkCountPerSide * 2, 4, 96);
-            float stepX = bounds.size.x / perSide;
-            float stepZ = bounds.size.z / perSide;
+            // Task 37: drain the coarse grid to its perimeter so low open valleys
+            // cannot consume contour attempts ahead of closed inland bowls.
+            const float preferredPitchMetres = 32f;
+            const int maximumSamplesPerAxis = 128;
+            int nx = Mathf.Clamp(Mathf.CeilToInt(bounds.size.x / preferredPitchMetres), 4, maximumSamplesPerAxis);
+            int nz = Mathf.Clamp(Mathf.CeilToInt(bounds.size.z / preferredPitchMetres), 4, maximumSamplesPerAxis);
+            float stepX = bounds.size.x / nx;
+            float stepZ = bounds.size.z / nz;
             if (stepX < 1f || stepZ < 1f) return chosen;
 
-            float margin = chunkSize;                             // keep off the world edge
-            float ringRadius = Mathf.Max(chunkSize * 0.5f, 60f);  // bearing sample distance
-
-            // Two picks in the same bowl would flood into one another and give one pond
-            // wearing two names, so the picks are kept a basin apart. The lake's own size
-            // is NOT part of this figure any more: each lake now stops at its own spill
-            // point, so two lakes in two basins cannot merge however close they sit - and
-            // spacing them by the largest lake the world allows was what thinned a small
-            // world down to two or three lakes.
-            float minSeparation = Mathf.Max(chunkSize * 1.5f, ringRadius * 2f);
-
-            List<Vector3> pos = new List<Vector3>();
-            List<float> rise = new List<float>();       // mean surrounding rise above centre
-            List<float> enclosure = new List<float>();  // fraction of bearings that are higher
-
-            const int Bearings = 8;
-
-            for (float wx = bounds.min.x + margin; wx <= bounds.max.x - margin; wx += stepX)
+            Vector3 origin = bounds.min;
+            var heights = new float[nx * nz];
+            // Task 37: use the same cell-centre lattice for native and archived ground.
+            if (raster != null)
             {
-                for (float wz = bounds.min.z + margin; wz <= bounds.max.z - margin; wz += stepZ)
+                var pitch = new Vector2(stepX, stepZ);
+                await raster(heights, nx, nz, new Vector2(origin.x, origin.z) + pitch * 0.5f, pitch);
+            }
+            else
+            {
+                for (int z = 0; z < nz; z++)
                 {
-                    float cy = GetHeightAt(terrains, wx, wz);
-
-                    float sum = 0f;
-                    int higher = 0;
-                    int valid = 0;
-
-                    for (int a = 0; a < Bearings; a++)
-                    {
-                        float ang = a * Mathf.PI * 2f / Bearings;
-                        float rx = wx + Mathf.Cos(ang) * ringRadius;
-                        float rz = wz + Mathf.Sin(ang) * ringRadius;
-                        if (rx < bounds.min.x || rx > bounds.max.x || rz < bounds.min.z || rz > bounds.max.z) continue;
-
-                        float ry = GetHeightAt(terrains, rx, rz);
-                        sum += ry;
-                        valid++;
-                        if (ry > cy + 0.5f) higher++;
-                    }
-
-                    if (valid == 0) continue;
-
-                    pos.Add(new Vector3(wx, cy, wz));
-                    rise.Add(sum / valid - cy);
-                    enclosure.Add(higher / (float)valid);
+                    float wz = origin.z + (z + 0.5f) * stepZ;
+                    for (int x = 0; x < nx; x++)
+                        heights[z * nx + x] = ground(origin.x + (x + 0.5f) * stepX, wz);
                 }
             }
 
-            if (pos.Count == 0) return chosen;
-
-            // Lowest centre first: "lowest basins" among those that qualify.
-            List<int> order = new List<int>(pos.Count);
-            for (int i = 0; i < pos.Count; i++) order.Add(i);
-            order.Sort((a, b) => pos[a].y.CompareTo(pos[b].y));
-
-            // Relaxed 2026-09-19: a hydraulically-eroded world has broad, gently-enclosed bowls, and the
-            // old 0.6 / 2 m gate rejected nearly all of them -- part of why no lakes appeared. A little
-            // over half the bearings rising, and a metre of relief, is still a basin and not a slope.
-            const float MinRelief = 1f;      // metres the surroundings must rise
-            const float MinEnclosure = 0.45f; // fraction of bearings that must be higher
-
-            // How far inside its own chunk a basin centre must sit to be preferred. A lake
-            // floods out from the centre to its spill point, so a centre hard against a
-            // chunk border produces a lake that straddles two chunks - the reported "lakes
-            // form at borders" fault. Keeping the centre a band inside the chunk lets the
-            // body sit within one chunk. Not a hard rule: if every real basin is near a
-            // border, the fallback passes below still place the lake rather than dropping
-            // it, because a real basin on genuine low ground beats an interior on a hill.
-            float borderMargin = Mathf.Clamp(chunkSize * 0.2f, 8f, chunkSize * 0.4f);
-
-            // Pass 1: genuine enclosed basins that also sit inside a chunk, lowest first.
-            for (int k = 0; k < order.Count && chosen.Count < count; k++)
+            float[] spill = Hydrology.FillDepressions(heights, nx, nz, 0f, null);
+            var candidates = new List<int>();
+            for (int i = 0; i < heights.Length; i++)
+                if (spill[i] > heights[i]) candidates.Add(i);
+            candidates.Sort((a, b) =>
             {
-                int idx = order[k];
-                if (enclosure[idx] < MinEnclosure || rise[idx] < MinRelief) continue;
-                if (ChunkBorderDistance(pos[idx], bounds, chunkSize) < borderMargin) continue;
-                if (TooClose(chosen, pos[idx], minSeparation)) continue;
-                chosen.Add(pos[idx]);
-            }
+                int rank = (spill[b] - heights[b]).CompareTo(spill[a] - heights[a]);
+                return rank != 0 ? rank : a.CompareTo(b);
+            });
 
-            // Pass 1b: genuine enclosed basins that fell in the border band. A real basin
-            // near a chunk seam is still a better lake than a shallow interior dish, so it
-            // is taken before the flat-ground fill - just after the clean-interior ones.
-            for (int k = 0; k < order.Count && chosen.Count < count; k++)
+            // Space duplicate seeds by the scan pitch. Chunk boundaries carry no drainage meaning.
+            float separation = 3f * Mathf.Max(stepX, stepZ);
+            foreach (int index in candidates)
             {
-                int idx = order[k];
-                if (enclosure[idx] < MinEnclosure || rise[idx] < MinRelief) continue;
-                if (TooClose(chosen, pos[idx], minSeparation)) continue;
-                chosen.Add(pos[idx]);
-            }
-
-            // Pass 2: flat terrain offered too few basins - fill with the lowest points,
-            // still de-clustered so they spread.
-            for (int k = 0; k < order.Count && chosen.Count < count; k++)
-            {
-                int idx = order[k];
-                if (TooClose(chosen, pos[idx], minSeparation)) continue;
-                chosen.Add(pos[idx]);
-            }
-
-            // Pass 3: guarantee the count when spacing cannot be met (small/flat world),
-            // taking the lowest remaining with no spacing rather than placing fewer.
-            for (int k = 0; k < order.Count && chosen.Count < count; k++)
-            {
-                Vector3 p = pos[order[k]];
-                if (!chosen.Contains(p)) chosen.Add(p);
+                var seed = new Vector3(origin.x + (index % nx + 0.5f) * stepX,
+                    heights[index], origin.z + (index / nx + 0.5f) * stepZ);
+                if (TooClose(chosen, seed, separation)) continue;
+                chosen.Add(seed);
+                if (chosen.Count == count) break;
             }
 
             return chosen;
@@ -823,27 +844,6 @@ namespace UniverseCreator.TerrainSystem
                 if (dx * dx + dz * dz < sq) return true;
             }
             return false;
-        }
-
-        /// <summary>
-        /// Distance in metres from a world point to the nearest chunk boundary line. Used
-        /// to prefer lake centres that sit inside a chunk rather than on a seam between
-        /// two, so a lake floods within one chunk. The chunk grid is anchored at the
-        /// world bounds' minimum corner and stepped by chunkSize, matching how the chunk
-        /// manager tiles the world.
-        /// </summary>
-        private static float ChunkBorderDistance(Vector3 p, Bounds bounds, float chunkSize)
-        {
-            if (chunkSize <= 0.01f) return float.MaxValue;
-
-            // Offset within the current chunk cell, on each axis.
-            float ox = Mathf.Repeat(p.x - bounds.min.x, chunkSize);
-            float oz = Mathf.Repeat(p.z - bounds.min.z, chunkSize);
-
-            // Nearest of the two borders on each axis, then the nearer axis overall.
-            float dx = Mathf.Min(ox, chunkSize - ox);
-            float dz = Mathf.Min(oz, chunkSize - oz);
-            return Mathf.Min(dx, dz);
         }
 
         // --- Lake size and shape (spec 11.7 / T19, revised 2026-08-18) --------------
@@ -951,12 +951,22 @@ namespace UniverseCreator.TerrainSystem
                                                 out float fillLevelMetres,
                                                 out float areaSquareMetres)
         {
-            fillLevelMetres = centre.y;
-            areaSquareMetres = 0f;
+            var result = SolveLakeContourAsync(ground, null, bounds, centre, null, 0f).GetAwaiter().GetResult();
+            fillLevelMetres = result.Level;
+            areaSquareMetres = result.Area;
+            return result.Outline;
+        }
+
+        // UC repair 37: both terrain sources use the same refinement and flood rules.
+        private static async ValueTask<(Polyline Outline, float Level, float Area, string Failure)> SolveLakeContourAsync(
+            GroundSampler ground, GroundRaster raster, Bounds bounds, Vector3 centre, float? graphSpill, float searchHalfExtent)
+        {
+            float fillLevelMetres = centre.y;
+            string contourFailure = null;
 
             int n = Mathf.Max(16, LakeGridResolution);
 
-            float half = LakeSearchReachMetres;
+            float half = Mathf.Max(LakeSearchReachMetres, searchHalfExtent);
             float windowX = centre.x;
             float windowZ = centre.z;
 
@@ -969,16 +979,32 @@ namespace UniverseCreator.TerrainSystem
                 float cell = half * 2f / n;
                 float ox = windowX - half;
                 float oz = windowZ - half;
+                if (pass == 0 && graphSpill.HasValue)
+                {
+                    // Put the graph's deepest sample exactly on a native shoreline sample.
+                    ox -= cell * 0.5f;
+                    oz -= cell * 0.5f;
+                }
 
-                float[] h = SampleLakeGrid(ground, bounds, ox, oz, cell, n);
+                float[] h;
+                if (raster != null)
+                {
+                    h = new float[n * n];
+                    await raster(h, n, n, new Vector2(ox + cell * 0.5f, oz + cell * 0.5f), Vector2.one * cell);
+                }
+                else h = SampleLakeGrid(ground, bounds, ox, oz, cell, n);
 
                 bool[] flooded;
-                float level, area;
+                float level;
 
                 // A finer pass that cannot hold water - the water reaches the edge of the
                 // tightened window at the very first step - leaves the coarser answer
                 // standing rather than throwing the lake away.
-                if (!FloodBasin(h, n, cell, ox, oz, centre, out flooded, out level, out area))
+                bool contained = graphSpill.HasValue
+                    ? FloodGraphLake(h, n, cell, ox, oz, centre, graphSpill.Value, out flooded, out level,
+                        out contourFailure)
+                    : FloodBasin(h, n, cell, ox, oz, centre, out flooded, out level, out _);
+                if (!contained)
                     break;
 
                 region = flooded;
@@ -987,7 +1013,6 @@ namespace UniverseCreator.TerrainSystem
                 originX = ox;
                 originZ = oz;
                 fillLevelMetres = level;
-                areaSquareMetres = area;
 
                 int minI, minJ, maxI, maxJ;
                 RegionBounds(flooded, n, out minI, out minJ, out maxI, out maxJ);
@@ -1010,7 +1035,7 @@ namespace UniverseCreator.TerrainSystem
                 half = widthMetres * 0.875f + cell;
             }
 
-            if (region == null) return null;
+            if (region == null) return (null, fillLevelMetres, 0f, contourFailure);
 
             // Two flooded cells touching only at a corner would make the traced loop pass
             // through that one point twice, and the walk would lose an edge there. The
@@ -1022,16 +1047,42 @@ namespace UniverseCreator.TerrainSystem
             // that is actually returned.
             int wetCells = 0;
             for (int i = 0; i < region.Length; i++) if (region[i]) wetCells++;
-            areaSquareMetres = wetCells * cellSize * cellSize;
+            float areaSquareMetres = wetCells * cellSize * cellSize;
 
             List<Vector3> loop = TraceRegionOutline(region, n, cellSize, originX, originZ, centre);
-            if (loop == null || loop.Count < 3) return null;
+            if (loop == null || loop.Count < 3)
+            {
+                return (null, fillLevelMetres, areaSquareMetres, "could not trace the wet region");
+            }
 
             loop = DropCollinear(loop);
             loop = LimitVertices(loop, LakeOutlineMaxVertices);
             loop = RoundCorners(loop);
 
-            return new Polyline(loop, true);
+            return (new Polyline(loop, true), fillLevelMetres, areaSquareMetres, contourFailure);
+        }
+
+        private static bool FloodGraphLake(float[] heights, int size, float cell, float originX, float originZ,
+            Vector3 centre, float spill, out bool[] region, out float level, out string contourFailure)
+        {
+            level = spill;
+            region = null;
+            contourFailure = null;
+            int x = Mathf.Clamp(Mathf.FloorToInt((centre.x - originX) / cell), 0, size - 1);
+            int z = Mathf.Clamp(Mathf.FloorToInt((centre.z - originZ) / cell), 0, size - 1);
+            int seed = z * size + x;
+            // At the exact spill the outlet can connect downstream. Trace the shore just
+            // below the sill and publish the graph's actual water elevation on the body.
+            float shore = spill - Mathf.Max(0.0001f, Mathf.Abs(spill) * 0.000001f);
+            if (!(heights[seed] < shore))
+            {
+                contourFailure = $"settled ground at the basin seed is {heights[seed]:0.###} m";
+                return false;
+            }
+            region = new bool[heights.Length];
+            if (!FloodAt(heights, size, seed, shore, region, new int[heights.Length], out _)) return true;
+            contourFailure = $"water escapes the {cell * size:0.##} m contour window from a {heights[seed]:0.###} m seed";
+            return false;
         }
 
         /// <summary>Ground height on a square grid of cell centres. Outside the world

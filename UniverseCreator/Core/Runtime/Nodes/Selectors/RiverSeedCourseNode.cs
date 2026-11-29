@@ -7,7 +7,7 @@
 //           producer, and `RiverCourseTracer.TraceDownhill` (RIV-2's route search) was
 //           an orphan algorithm with no node able to reach it. This node is the seam
 //           between them: it takes the seeded points, walks each one downhill to the
-//           sea, and carves the resulting course.
+//           receiving water, and carves the resulting course.
 //
 //  WHY A THIRD NODE AND NOT A NEW INPUT ON River Network
 //  -----------------------------------------------------
@@ -41,12 +41,9 @@
 //
 //  WHY THE BED CANNOT CLIMB
 //  ------------------------
-//  The walk runs on `filled`, the depression-filled surface, which priority-flood
-//  guarantees never decreases against the flow direction. So a course traced on it
-//  descends BY CONSTRUCTION and needs no "enforce downhill" correction pass - the
-//  same guarantee River Network and River Fill rely on. (Tracing on the RAW height
-//  would stall in every noise pit, which is why the tracer is a cost search and not a
-//  steepest-descent walk.)
+//  Routes allow level or falling steps on the original ground. Filled heights
+//  classify potential lake outlets. A final bed pass handles overlapping stamps
+//  and authored depth profiles that can otherwise reverse the bed grade.
 //
 //  DEEPENING ONLY. Like Lake Basin and River Network, the cut is subtractive: a
 //  channel lowers ground and never raises it, because raising ground to meet a
@@ -67,7 +64,7 @@ using UnityEngine;
 namespace UniverseCreator.Nodes.Selectors
 {
     /// <summary>
-    /// Traces a river course downhill from each seeded headwater to the sea and carves it,
+    /// Traces a river course downhill from each seeded headwater to a lake basin or the ocean and carves it,
     /// emitting the same (Height, River Mask) pair as River Network so the identical
     /// Fill / Banks / scatter tail consumes it. Feed it River Source Seed's mask.
     /// </summary>
@@ -81,7 +78,7 @@ namespace UniverseCreator.Nodes.Selectors
         {
             get
             {
-                return "Walks each seeded headwater downhill to the sea and carves the course. " +
+                return "Follows low ground from each seeded headwater to a lake basin or the ocean and carves the course. " +
                        "Feed it River Source Seed's mask; its outputs match River Network, so " +
                        "River Fill, Banks and scatter exclusion all read it unchanged.";
             }
@@ -111,7 +108,7 @@ namespace UniverseCreator.Nodes.Selectors
         /// </summary>
         public int solveResolution = 256;
 
-        /// <summary>Normalised sea height. A course ends at the first cell below it.</summary>
+        /// <summary>Normalised sea height used to classify the edge-connected ocean.</summary>
         public float seaLevel = 0.35f;
 
         // -- Which seeds become rivers --------------------------------------------
@@ -148,9 +145,10 @@ namespace UniverseCreator.Nodes.Selectors
         public float channelDepth = 0.01f;
 
         /// <summary>
-        /// UC-T03-04: extra metres of search cost per metre of climb, clamped to at least one.
-        /// Finite values let a route cross a pit lip; nonfinite values reject the build.
+        /// Task 37: extra metres of search cost per metre above the local low ground, clamped to at least one.
+        /// Saved graphs retain the existing field name. Nonfinite values reject the build.
         /// </summary>
+        [InspectorName("Valley Preference"), Tooltip("Higher values favor lower ground over shorter hillside routes. All routes allow only level or falling steps.")]
         public float uphillPenalty = 1000f;
 
         /// <summary>UC-T03-04: maximum settled cells per source; zero uses the whole solve lattice.
@@ -208,9 +206,8 @@ namespace UniverseCreator.Nodes.Selectors
 
             int res = TileWindows.DrainageResolution(solveResolution); // UC repair 30: seeded and automatic courses share the same supported grid.
 
-            // needFlow: false - this node routes with the cost search, not with flow
-            // directions, and `filled` (which is what it traces on) is solved either way.
-            // Skipping the flow pass skips most of the solve's cost.
+            // The cost search uses original heights. The filled surface is only needed
+            // for the standing-water outlet classification.
             WorldDrainage wd = WorldDrainage.Solve(this, 0, tile, res, 0f, false, stop);
             if (wd == null || wd.filled == null) return Passthrough(outputIndex, src);
             if (stop != null && stop.StopRequested) return null;
@@ -270,7 +267,7 @@ namespace UniverseCreator.Nodes.Selectors
         }
 
         /// <summary>
-        /// Picks the headwaters, traces each one to the sea, and stamps the courses into a
+        /// Picks the headwaters, traces each one to receiving water, and stamps the courses into a
         /// world-scale cut field and mask. Exposed-by-structure rather than inlined so the
         /// gate can reason about it; both outputs are built together because one trace
         /// serves them both.
@@ -301,13 +298,13 @@ namespace UniverseCreator.Nodes.Selectors
             if (cap == 0) return;
 
             // 1. Candidates: strong enough to be a headwater, and above the sea (a sub-sea
-            //    "source" has nowhere to flow and the tracer would refuse it anyway).
+            //    "source" has nowhere to flow).
             float thr = Mathf.Clamp01(sourceThreshold);
             List<int> cand = new List<int>();
             for (int i = 0; i < n; i++)
             {
                 if ((i & 1023) == 0 && stop != null && stop.StopRequested) return;
-                if (sources[i] >= thr && filled[i] >= sea) cand.Add(i);
+                if (sources[i] >= thr && wd.height.arr[i] >= sea) cand.Add(i);
             }
             if (cand.Count == 0) return;
 
@@ -339,8 +336,14 @@ namespace UniverseCreator.Nodes.Selectors
                 if (ok) seeds.Add(i);
             }
 
-            // 3. Trace each, stamp the channel. A seed with no reachable outlet is skipped,
-            //    not an error: an endorheic basin genuinely has no river to the sea.
+            // 3. Classify receiving water once for every seed. A closed dry hollow
+            //    without a level or falling route leaves no incomplete trench.
+            float[] ground = wd.height.arr;
+            bool[] water = SeaLevelFloor.FloodOceanFromEdges(ground, resX, resZ, sea);
+            bool[] lakes = RiverNetworkNode.ClassifyLakes(wd, water, RiverNetworkNode.DefaultLakeBasinDepth, resX, resZ, n, stop);
+            if (stop != null && stop.StopRequested) return;
+            for (int c = 0; c < n; c++) water[c] |= lakes[c];
+
             float wMulMouth = taperAlongCourse ? Mathf.Max(0.01f, mouthWidthMultiplier) : 1f;
             float dMulMouth = taperAlongCourse ? Mathf.Max(0.01f, mouthDepthMultiplier) : 1f;
             var workspace = new RiverSearchWorkspace(n); // UC-T03-04: one indexed heap for every source in this pass.
@@ -352,7 +355,7 @@ namespace UniverseCreator.Nodes.Selectors
             {
                 if (stop != null && stop.StopRequested) return;
 
-                RiverSearchResult search = RiverCourseTracer.TraceDownhill(filled, resX, resZ, seeds[s], sea,
+                RiverSearchResult search = RiverCourseTracer.TraceValley(ground, resX, resZ, seeds[s], water,
                     penalty, cellSize, worldHeightM, visits, workspace, cancelled);
                 if (search.Status == RiverSearchStatus.Cancelled) return;
                 if (search.Status == RiverSearchStatus.VisitLimitExceeded || search.Status == RiverSearchStatus.InvalidInput)
@@ -363,7 +366,7 @@ namespace UniverseCreator.Nodes.Selectors
 
                 float lastStation = course.Count - 1;
                 float sourceArcM = 0;
-                for (int p = 0; p < course.Count; p++)
+                for (int p = 0; p < course.Count - 1; p++)
                 {
                     if (stop != null && stop.StopRequested) return;
                     // t runs 0 at the headwater to 1 at the mouth (RIV-3).
@@ -415,12 +418,18 @@ namespace UniverseCreator.Nodes.Selectors
                     int cell = course[p]; // UC-T03-09: wider shared stations keep their own complete profile.
                     if (stationHalf >= widths[cell])
                     {
-                        widths[cell] = stationHalf; depths[cell] = stationDepth * worldHeightM;
-                        downstream[cell] = p + 1 < course.Count ? course[p + 1] : -1;
+                        widths[cell] = stationHalf;
+                        downstream[cell] = water[course[p + 1]] ? -1 : course[p + 1];
                         reachIds[cell] = id + ":reach:" + seeds[s];
                     }
                 }
             }
+
+            for (int c = 0; c < n; c++)
+                if (water[c]) { cutNorm[c] = 0f; maskNorm[c] = 0f; }
+            if (!RiverNetworkNode.EnforceDownhillTrench(ground, cutNorm, null, downstream, stop, widths)) return;
+            for (int c = 0; c < n; c++)
+                if (widths[c] > 0f) depths[c] = cutNorm[c] * worldHeightM;
         }
 
         /// <summary>

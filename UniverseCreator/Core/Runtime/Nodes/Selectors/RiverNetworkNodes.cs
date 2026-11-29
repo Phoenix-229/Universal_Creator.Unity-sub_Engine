@@ -39,12 +39,9 @@
 //    - Coarse-to-chunk reading: wd.ReadAtChunk, the established seam-free pattern.
 //      A per-chunk network would restart at every border and step at the seams.
 //
-//  WHY THE BED CANNOT CLIMB (and why no "enforce downhill" pass is needed)
-//  ----------------------------------------------------------------------
-//  The trench is cut below the DEPRESSION-FILLED surface, and priority-flood
-//  guarantees `filled` never decreases against the flow direction. So a bed of
-//  filled - depth is monotonically descending BY CONSTRUCTION: an uphill reach is
-//  not representable, which is the same guarantee step 4 gives the manual solver.
+//  Task 37: ground grade selects the channel directions. Hydraulic depths can
+//  still vary between stations, so the coarse bed needs its own downhill pass.
+//  The native terrain and fitted water are verified separately after settlement.
 //
 //  Deterministic: a pure function of the height field. No RNG, no clock.
 // -----------------------------------------------------------------------------
@@ -116,7 +113,8 @@ namespace UniverseCreator.Nodes.Selectors
         /// Pooled depth (normalised) above which a depression counts as a lake, so a
         /// river entering it ends as a mouth. Matches the terrain passes' basinDepth.
         /// </summary>
-        public float lakeBasinDepth = 0.01f;
+        public float lakeBasinDepth = DefaultLakeBasinDepth;
+        internal const float DefaultLakeBasinDepth = 0.01f;
 
         // UC-T03-07: valid lake spills bypass initiation thresholds, never protected lake cells.
         /// <summary>Generate dry downhill channels from existing open lakes; false retains threshold-only extraction.</summary>
@@ -318,7 +316,7 @@ namespace UniverseCreator.Nodes.Selectors
 
         /// <summary>Connected pools of depression-filled land: depth >= minDepth and at least
         /// MinLakeAreaCells cells. Ocean cells are excluded (they are water already).</summary>
-        private static bool[] ClassifyLakes(WorldDrainage wd, bool[] ocean, float minDepth,
+        internal static bool[] ClassifyLakes(WorldDrainage wd, bool[] ocean, float minDepth,
                                             int resX, int resZ, int count, StopToken stop)
         {
             bool[] pooled = new bool[count];
@@ -493,6 +491,11 @@ namespace UniverseCreator.Nodes.Selectors
             bool[] water = new bool[count];
             for (int i = 0; i < count; i++)
                 water[i] = ocean[i] || (isLake != null && isLake[i]);
+
+            // Task 37: derive the channel tree once, after classifying both kinds of receiving water.
+            WorldDrainage readLattice = wd;
+            wd = wd.RouteRiversOnGround(water, stop);
+            if (stop != null && stop.StopRequested) return null;
 
             // -----------------------------------------------------------------
             // WORLD SCALING. Resolve the two absolute numbers into values this world
@@ -708,6 +711,10 @@ namespace UniverseCreator.Nodes.Selectors
             }
             if (stop != null && stop.StopRequested) return null;
 
+            // Task 37: align coarse hydraulic depths with the ground and floodplain cut at each directed station.
+            if (!EnforceDownhillTrench(wd.height.arr, cutNorm, plainNorm, pubDownstream, stop)) return null;
+            for (int c = 0; c < count; c++) pubDepth[c] = cutNorm[c] * worldHeightM;
+
             // UC-T02-07: workers return channel metadata with their field; only the accepted terrain commit publishes it.
             // UC-T03-06: lake/sea identity and directed junctions use that same captured product and commit owner.
             RiverOutletTopology outlets = RiverNetworkExtractor.BuildOutlets(wd, net, outletWater, tile.RunId.WorldId, id,
@@ -719,8 +726,39 @@ namespace UniverseCreator.Nodes.Selectors
 
             float[] waterCoarse = new float[count];
             for (int i = 0; i < count; i++) waterCoarse[i] = water[i] ? 1f : 0f;
-            return new WorldFields { drainage = wd, cut = cutNorm, plain = plainNorm, strength = strength,
+            return new WorldFields { drainage = readLattice, cut = cutNorm, plain = plainNorm, strength = strength,
                 water = waterCoarse, publications = publications.ToArray() };
+        }
+
+        // Topological order handles confluences before either downstream station is finalized.
+        // Standing water and filtered reaches own their terrain, so only active channel cuts are deepened.
+        internal static bool EnforceDownhillTrench(float[] ground, float[] cut, float[] plain, int[] downstream,
+            StopToken stop, float[] stations = null)
+        {
+            int count = cut.Length;
+            float[] active = stations ?? cut;
+            var incoming = new byte[count]; // The D8 stencil has at most eight incoming stations.
+            var ready = new int[count];
+            int head = 0, tail = 0;
+            for (int c = 0; c < count; c++)
+            {
+                if ((c & 8191) == 0 && stop != null && stop.StopRequested) return false;
+                int next = downstream[c];
+                if (active[c] > 0 && next >= 0 && active[next] > 0) incoming[next]++;
+            }
+            for (int c = 0; c < count; c++)
+                if (active[c] > 0 && incoming[c] == 0) ready[tail++] = c;
+            while (head < tail)
+            {
+                if ((head & 8191) == 0 && stop != null && stop.StopRequested) return false;
+                int c = ready[head++], next = downstream[c];
+                if (next < 0 || active[next] <= 0) continue;
+                float bed = ground[c] - (cut[c] + (plain == null ? 0f : plain[c]));
+                float shoulder = plain == null ? 0f : plain[next];
+                cut[next] = Mathf.Max(cut[next], ground[next] - shoulder - bed);
+                if (--incoming[next] == 0) ready[tail++] = next;
+            }
+            return true;
         }
 
         private Matrix ReadWorldFields(int outputIndex, Matrix src, WorldFields fields, StopToken stop)

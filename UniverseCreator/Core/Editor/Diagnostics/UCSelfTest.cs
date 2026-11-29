@@ -332,6 +332,7 @@ namespace UniverseCreator.Editor.Diagnostics
             TestWeatherRegionTransitions(); // UC-T08-06: real typed graph, bounded cached fronts, overlapping/moving regions and large-instant gusts.
             TestEnvironmentLightingSamples(); // UC-T08-07: captured clock/bias, actual sky/light/fog consumers, nested worlds and owned native retirement.
             TestContinuousSkyLighting(); // UC Scene/Play: bounded sky/ambient transitions and sub-day lunar continuity.
+            TestHorizonExposure(); TestDaylightLunarHandover(); // UC repair 36: complete-suite coverage of the reported white-ground band and phase-dependent handover.
             TestCatalogStars(); // UC celestial repair: catalog coordinates, real controls and reversible native publication.
             TestMeteredDaylightAndSeasons(); // UC midday repair: independent diffuse integral, readable gray-card exposure and continuous solar publication.
             TestBoundedEnvironmentEffects(); // UC-T08-08: worker noise, real tier/sky/cookie/particle consumers, teleports, limits and retirement.

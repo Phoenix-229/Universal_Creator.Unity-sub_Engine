@@ -628,6 +628,15 @@ namespace UniverseCreator
         public static void Thermal(Matrix heights, ThermalSettings settings,
                                    Action<float> onProgress = null,
                                    Func<bool> isCancelled = null)
+#if UNITY_EDITOR && UNITY_EDITOR_WIN
+        {
+            Thermal(heights, settings, onProgress, isCancelled, null);
+        }
+
+        // Task 37: the optional backend belongs to this generation snapshot.
+        internal static void Thermal(Matrix heights, ThermalSettings settings, Action<float> onProgress,
+            Func<bool> isCancelled, ThermalErosionNative.Session native)
+#endif
         {
             if (heights == null) throw new ArgumentNullException("heights");
 
@@ -671,64 +680,13 @@ namespace UniverseCreator
             {
                 if (isCancelled != null && isCancelled()) return;
 
-                Array.Clear(delta, 0, delta.Length);
-
-                for (int z = 1; z < sizeZ - 1; z++)
-                {
-                    for (int x = 1; x < sizeX - 1; x++)
-                    {
-                        int pos = z * sizeX + x;
-                        float centre = heights.arr[pos];
-
-                        float totalExcess = 0f;
-                        float maxExcess = 0f;
-
-                        for (int n = 0; n < 8; n++)
-                        {
-                            excess[n] = 0f;
-
-                            int npos = (z + offZ[n]) * sizeX + (x + offX[n]);
-                            float drop = centre - heights.arr[npos];
-                            if (drop <= 0f) continue;
-
-                            float allowance = isDiagonal[n] ? maxDeltaDiagonal : maxDeltaStraight;
-                            float over = drop - allowance;
-                            if (over <= 0f) continue;
-
-                            // Half the excess: the neighbour rises as this pixel
-                            // falls, so half each lands them exactly at the angle.
-                            excess[n] = over * 0.5f;
-                            totalExcess += excess[n];
-                            if (excess[n] > maxExcess) maxExcess = excess[n];
-                        }
-
-                        if (totalExcess <= 1e-7f) continue;
-
-                        // Musgrave's cap: the volume shed is set by the STEEPEST
-                        // single neighbour, then split among all downhill
-                        // neighbours in proportion to their excess.
-                        //
-                        // Scaling by totalExcess instead is the obvious-looking
-                        // mistake and it is unstable: a pixel atop a vertical
-                        // wall has three downhill neighbours, so it would shed
-                        // roughly three times too much in one pass, invert the
-                        // profile, and rebuild the wall one pixel over. Verified
-                        // by the thermal slope test, which caught exactly that.
-                        float move = maxExcess * amount;
-                        float scale = move / totalExcess;
-
-                        for (int n = 0; n < 8; n++)
-                        {
-                            if (excess[n] <= 0f) continue;
-
-                            float amountMoved = excess[n] * scale;
-                            int npos = (z + offZ[n]) * sizeX + (x + offX[n]);
-
-                            delta[pos] -= amountMoved;
-                            delta[npos] += amountMoved;
-                        }
-                    }
-                }
+#if UNITY_EDITOR && UNITY_EDITOR_WIN
+                // Task 37: the managed path clears scratch after any refused native pass.
+                if (native == null || !native.TryComputeDelta(heights.arr, delta, sizeX, sizeZ,
+                        maxDeltaStraight, maxDeltaDiagonal, amount))
+#endif
+                    ThermalDeltaManaged(heights.arr, delta, sizeX, sizeZ, maxDeltaStraight,
+                        maxDeltaDiagonal, amount, offX, offZ, isDiagonal, excess);
 
                 for (int i = 0; i < heights.arr.Length; i++)
                     heights.arr[i] += delta[i];
@@ -746,6 +704,63 @@ namespace UniverseCreator
             {
                 Matrix relaxed = MatrixOperations.GaussianBlur(heights, settings.relax);
                 Array.Copy(relaxed.arr, heights.arr, heights.arr.Length);
+            }
+        }
+
+        // Task 37: preserve the managed pass as the reference and portable fallback.
+        internal static void ThermalDeltaManaged(float[] heights, float[] delta, int sizeX, int sizeZ,
+            float maxDeltaStraight, float maxDeltaDiagonal, float amount, int[] offX, int[] offZ,
+            bool[] isDiagonal, float[] excess)
+        {
+            Array.Clear(delta, 0, delta.Length);
+
+            for (int z = 1; z < sizeZ - 1; z++)
+            {
+                for (int x = 1; x < sizeX - 1; x++)
+                {
+                    int pos = z * sizeX + x;
+                    float centre = heights[pos];
+
+                    float totalExcess = 0f;
+                    float maxExcess = 0f;
+
+                    for (int n = 0; n < 8; n++)
+                    {
+                        excess[n] = 0f;
+
+                        int npos = (z + offZ[n]) * sizeX + (x + offX[n]);
+                        float drop = centre - heights[npos];
+                        if (drop <= 0f) continue;
+
+                        float allowance = isDiagonal[n] ? maxDeltaDiagonal : maxDeltaStraight;
+                        float over = drop - allowance;
+                        if (over <= 0f) continue;
+
+                        // Half the excess: the neighbour rises as this pixel
+                        // falls, so half each lands them exactly at the angle.
+                        excess[n] = over * 0.5f;
+                        totalExcess += excess[n];
+                        if (excess[n] > maxExcess) maxExcess = excess[n];
+                    }
+
+                    if (totalExcess <= 1e-7f) continue;
+
+                    // The steepest neighbour caps the total volume. Using the sum
+                    // instead can invert the profile when several neighbours are lower.
+                    float move = maxExcess * amount;
+                    float scale = move / totalExcess;
+
+                    for (int n = 0; n < 8; n++)
+                    {
+                        if (excess[n] <= 0f) continue;
+
+                        float amountMoved = excess[n] * scale;
+                        int npos = (z + offZ[n]) * sizeX + (x + offX[n]);
+
+                        delta[pos] -= amountMoved;
+                        delta[npos] += amountMoved;
+                    }
+                }
             }
         }
 

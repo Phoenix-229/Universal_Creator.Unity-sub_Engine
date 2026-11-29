@@ -537,7 +537,7 @@ namespace UniverseCreator.Editor.Utilities
                         case "maxRivers": return "rivers";
                         case "minSourceSpacingMetres": case "channelHalfWidthMetres": case "floodplainMetres": return "world metres";
                         case "mouthWidthMultiplier": case "mouthDepthMultiplier": return "dimensionless multiplier";
-                        case "uphillPenalty": return "extra metres of search cost per metre of climb"; // UC-T03-04: physical routing costs.
+                        case "uphillPenalty": return "extra metres of search cost per metre above local low ground"; // Task 37.
                         case "maxSearchVisits": return "settled cells per source; zero allows the entire solve lattice";
                         case "profile": return "RiverProfileCurves: enabled toggle; width/depth base/min in metres, velocity base/min in metres per second; dimensionless curve multipliers over source-to-mouth fraction 0..1.";
                     }

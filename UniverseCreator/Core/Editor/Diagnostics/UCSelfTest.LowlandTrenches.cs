@@ -22,6 +22,9 @@ namespace UniverseCreator.Editor.Diagnostics
             public override string NodeName => "Lowland trench fixture";
             public override NodeCategory Category => NodeCategory.Creator;
             public bool basinPair;
+            public float basinCentreZ = 900f;
+            public float basinRimRise;
+            public float groundOffset;
             /// <inheritdoc />
             protected override void Create(Matrix matrix, TileData tile, StopToken stop)
             {
@@ -33,15 +36,18 @@ namespace UniverseCreator.Editor.Diagnostics
                     {
                         float worldX = matrix.worldPos.x + x * matrix.PixelSize.x;
                         // 243 m at the head, 207 m at the sea edge; a shallow cross-slope converges flow.
-                        matrix.arr[z * matrix.rect.size.x + x] = 0.405f - 0.06f * (worldZ / 2048f)
+                        matrix.arr[z * matrix.rect.size.x + x] = 0.405f + groundOffset - 0.06f * (worldZ / 2048f)
                             + 0.003f * Mathf.Abs(worldX - 1024f) / 1024f;
                         // UC-T03-01: identical depressions; only the western one has a real lake footprint.
                         if (basinPair)
                         {
                             float dx = Mathf.Min(Mathf.Abs(worldX - 320f), Mathf.Abs(worldX - 1728f));
-                            float dz = worldZ - 900f;
-                            float bowl = Mathf.Clamp01(1f - (dx * dx + dz * dz) / (160f * 160f));
-                            matrix.arr[z * matrix.rect.size.x + x] -= 0.06f * bowl;
+                            float dz = worldZ - basinCentreZ;
+                            float distanceSquared = (dx * dx + dz * dz) / (160f * 160f);
+                            float bowl = Mathf.Clamp01(1f - distanceSquared);
+                            // Task 37: an elevated rim and floor give the native fallback a genuine inland bowl.
+                            float rise = basinRimRise * Mathf.Clamp01(2f - Mathf.Sqrt(distanceSquared));
+                            matrix.arr[z * matrix.rect.size.x + x] += rise - 0.06f * bowl;
                         }
                     }
                 }

@@ -349,7 +349,12 @@ namespace UniverseCreator.Nodes.Outputs
                         if (stop != null && stop.StopRequested) return;
                     }
 
-                    // UC-T08-15: a fixed accepted water plane cannot follow a rigid terrain lift. Preserve its actual bed reference exactly.
+                    // Task 37: first builds already know the selected wet samples before any Lake object exists.
+                    foreach (GraphPublication publication in tile.CurrentPublications())
+                        if (publication is LakeDistributionGraphPublication lake) lake.RestoreBed(composed, work, stop);
+                    if (stop != null && stop.StopRequested) return;
+
+                    // UC-T08-15: preserve the bed reference under existing scene water as well.
                     float[] fineLakeMask = BuildLakeMask(work);
                     if (fineLakeMask != null)
                         for (int i = 0; i < work.arr.Length; i++)
