@@ -311,6 +311,7 @@ namespace UniverseCreator.TerrainSystem
         private void OnDisable()
         {
             if (Active == this) Active = null;
+            pending.Clear(); decals.Clear(); // UC-T04-09A: a later enable cannot replay impulses from retired contact owners.
             ReleaseResources();
 
             // Tell the surface shader the sim is gone. Leaving the flag on would
@@ -411,7 +412,11 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         public void Emit(WaterImpulse impulse)
         {
-            if (impulse.radius <= 0f) return;
+            if (tier == RippleTier.Off || impulse.radius <= 0f ||
+                !RiverChannelSnapshot.Finite(impulse.worldXZ.x) || !RiverChannelSnapshot.Finite(impulse.worldXZ.y) ||
+                !RiverChannelSnapshot.Finite(impulse.radius) || !RiverChannelSnapshot.Finite(impulse.strength) ||
+                !RiverChannelSnapshot.Finite(impulse.ringness) || !RiverChannelSnapshot.Finite(impulse.sharpness) ||
+                !RiverChannelSnapshot.Finite(impulse.foam)) return; // UC-T04-08/09A: malformed or disabled emitters cannot poison a persistent GPU field.
 
             // Anything outside the window is dropped here rather than clipped in
             // the shader, because the mesh it would add is pure waste - a quad

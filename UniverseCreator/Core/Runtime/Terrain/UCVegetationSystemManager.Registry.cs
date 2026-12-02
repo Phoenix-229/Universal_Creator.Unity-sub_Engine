@@ -89,7 +89,7 @@ namespace UniverseCreator.TerrainSystem
         private const int SpeciesKeyIndexMax = (1 << SpeciesKeyIndexBits) - 1;
 
         /// <summary>What one chunk contributed for one prototype.</summary>
-        private struct SpeciesTally
+        internal struct SpeciesTally // UC-T06-12: retained in the unpublished registration record.
         {
             public int key;
             public int count;
@@ -99,7 +99,7 @@ namespace UniverseCreator.TerrainSystem
         /// One chunk's contribution. Pooled and reused; every field is reset in
         /// <see cref="ClearRecord"/> rather than by allocating a fresh instance.
         /// </summary>
-        private class ChunkRecord
+        internal class ChunkRecord // UC-T06-12: one representation for accepted and staged tallies.
         {
             public readonly int[] perKind = new int[ScatterKindCount];
 
@@ -188,6 +188,9 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         public void BeginChunkRegistration(int owner)
         {
+            // UC-T06-12: replacement channels reset their unpublished tally, preserving accepted live totals.
+            if (registrationReplacements.TryGetValue(owner, out var replacement))
+            { ClearRecord(replacement.record); replacement.record.suspended = true; return; }
             ChunkRecord record;
             if (chunkRecords.TryGetValue(owner, out record))
             {
@@ -592,6 +595,7 @@ namespace UniverseCreator.TerrainSystem
 
         private ChunkRecord EnsureRecord(int owner)
         {
+            if (registrationReplacements.TryGetValue(owner, out var replacement)) return replacement.record; // UC-T06-12
             ChunkRecord record;
             if (chunkRecords.TryGetValue(owner, out record)) return record;
 

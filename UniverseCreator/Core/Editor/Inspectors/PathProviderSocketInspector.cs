@@ -6,6 +6,11 @@
 //           provider surface it speaks, and how much provider-owned ground it is
 //           holding right now.
 //
+//  RESTORED IN PLG-5. An over-wide linker teardown deleted this along with the
+//  product-named bridge; only the bridge was in scope. The socket it draws is
+//  product-neutral (the tool supplies its own name as data), so leaving the socket
+//  with Unity's default inspector would have been a half-removal.
+//
 //  WHY THE STATUS IS SHOWN ON THIS SIDE TOO
 //  ----------------------------------------
 //  A two-product integration that only reports on one side is debuggable by the
@@ -13,6 +18,10 @@
 //  standing in this inspector, so this is where the answer belongs: accepted or
 //  refused, the name the tool gives itself, and the held-region count that shows
 //  whether a release actually happened.
+//
+//  The Connected Plugins window answers the other question - what announced itself
+//  with a [UCPlugin] descriptor and needs no wiring at all. Neither replaces the
+//  other; this one is for a tool entered by hand.
 //
 //  NOTHING HERE RE-DECIDES ANYTHING
 //  --------------------------------

@@ -56,6 +56,14 @@ namespace UniverseCreator.Nodes.Scatter
     public class UnderwaterScatterNode : ScatterNodeBase
     {
         public override string NodeName { get { return "Underwater Scatter"; } }
+
+        /// <summary>
+        /// This node IS the aquatic path, so the shared water exclusion must not touch it.
+        /// Opting in here rather than letting authors untick `avoidWater` keeps the land
+        /// nodes safe by default: a land scatter cannot be mis-configured into the sea,
+        /// and the one node that belongs under water says so in code.
+        /// </summary>
+        protected override bool IsAquaticScatter { get { return true; } }
         public override string Tooltip { get { return "Places aquatic plants and seabed props at the depth each species lives at."; } }
         public override string Channel { get { return "underwater"; } }
 
@@ -71,12 +79,19 @@ namespace UniverseCreator.Nodes.Scatter
 
         /// <summary>Fallback maximum submersion depth. Deeper seabed is left bare.</summary>
         public float maxDepth = 0.15f;
+        /// <summary>UC-T06-11: explicitly retains the authored normalized water-plane fallback for legacy graphs without usable water/species observations.</summary>
+        [Tooltip("Allow the authored legacy normalized water plane only when no usable water/species observations exist. Disable to report missing water instead of assuming this plane.")]
+        public bool allowLegacyWaterPlane = true;
 
         public override bool WasStubbed { get { return false; } }
 
         protected override List<ScatterCandidate> SolvePlacement(
             Matrix height, Matrix mask, TileData tile, StopToken stop)
         {
+            // UC-T06-11: invalid fallback bands are authoring errors; clamping/swapping must not plant an accidental dry shoreline.
+            if (!TerrainSystem.ScatterApplier.Finite(waterLevel) || waterLevel < 0f || waterLevel > 1f ||
+                !TerrainSystem.ScatterApplier.Finite(minDepth) || !TerrainSystem.ScatterApplier.Finite(maxDepth) || minDepth <= 0f || maxDepth < minDepth)
+                throw new System.ArgumentException("Underwater fallback needs a finite normalized water plane in [0,1] and ordered positive normalized depths.");
             if (EcologyGoverns(height, tile))
             {
                 // The depth test has to run per candidate against that candidate's own
@@ -89,6 +104,23 @@ namespace UniverseCreator.Nodes.Scatter
 
                 return base.SolvePlacement(height, mask, tile, stop);
             }
+
+            if (tile.worldGraphGround?.Water?.HasSurfaces == true) // UC-T06-11: undescribed legacy prototypes still use real accepted water where it exists.
+            {
+                minHeight = 0f; maxHeight = 1f;
+                var candidates = base.SolvePlacement(height, mask, tile, stop);
+                if (candidates == null || (stop != null && stop.StopRequested)) return candidates;
+                var retained = new List<ScatterCandidate>(candidates.Count);
+                foreach (var candidate in candidates)
+                {
+                    if (stop != null && stop.StopRequested) return retained;
+                    if (!tile.worldGraphGround.Water.TryStillSurface(candidate.worldX, candidate.worldZ, out float surface)) continue;
+                    float depth = surface - height.GetWorldHeight(candidate.worldX, candidate.worldZ);
+                    if (depth >= minDepth * tile.worldHeight && depth <= maxDepth * tile.worldHeight) retained.Add(candidate);
+                }
+                return retained;
+            }
+            if (!allowLegacyWaterPlane) throw new System.InvalidOperationException("Underwater Scatter has no usable water observations; its explicit legacy water-plane fallback is disabled."); // UC-T06-11
 
             // No roster described. Depth below a plane IS a height band, expressed
             // from the surface downward: depth d means height (waterLevel - d).
@@ -105,6 +137,26 @@ namespace UniverseCreator.Nodes.Scatter
             if (maxHeight < minHeight) maxHeight = minHeight;
 
             return base.SolvePlacement(height, mask, tile, stop);
+        }
+
+        /// <summary>UC-T06-11: preserves the selected aquatic species depth band for final native root contact.</summary>
+        /// <param name="instance">Prepared aquatic instance; pose/identity remain unchanged.</param>
+        /// <param name="tile">Captured worker tile and object species roster; missing descriptions retain the explicit normalized legacy plane/band.</param>
+        protected override void BindWaterContact(ref ScatterInstance instance, TileData tile)
+        {
+            base.BindWaterContact(ref instance, tile);
+            instance.ground.requiresAquaticWater = true;
+            instance.ground.requiresAcceptedWater = tile.worldGraphGround?.Water?.HasSurfaces == true;
+            instance.ground.aquaticDepthRangeMetres = new Vector2(minDepth, maxDepth) * tile.worldHeight;
+            instance.ground.fallbackWaterY = tile.worldPos.y + waterLevel * tile.worldHeight;
+            var table = tile.ecology?.TableFor(Channel);
+            int slot = instance.prototypeIndex;
+            if (table?.envelopes != null && slot >= 0 && slot < table.count && slot < table.envelopes.Length && table.envelopes[slot] != null &&
+                table.envelopes[slot].submergedDepthRangeM.y > 0f)
+            {
+                Vector2 range = table.envelopes[slot].submergedDepthRangeM;
+                instance.ground.aquaticDepthRangeMetres = range; // UC-T06-11: preserve the actual species band; final contact separately requires positive depth.
+            }
         }
 
         protected override void PlaceInstances(Matrix height, Matrix mask, TileData tile,

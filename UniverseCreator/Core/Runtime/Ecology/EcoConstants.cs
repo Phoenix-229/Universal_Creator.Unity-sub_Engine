@@ -106,6 +106,18 @@ namespace UniverseCreator.Ecology
         /// <summary>m2/m2. Upper clamp on leaf area index; denser than any measured closed canopy.</summary>
         public const float LeafAreaIndexMax = 12f;
 
+        /// <summary>m2/m2. VEG-1: leaf area overhead above which a crown's footprint is considered to
+        /// physically occupy the ground beneath it, so a Deny-policy understory species is carved out
+        /// and a Thin-policy one is reduced. Below it the crown is too sparse to reserve the microsite.</summary>
+        public const float MicrositeExclusionLaiThreshold = 0.5f;
+
+        /// <summary>Normalised climate units. BIO-1/BIO-8: half-width, in the classifier's 0-1
+        /// temperature/moisture space, of the ecotone band around a Whittaker threshold - a pixel
+        /// within this much of a class break reads as a transition rather than a hard interior. It is
+        /// the climate-space expression of the same ecotone-width idea <see cref="Ecotone"/> applies
+        /// spatially, kept here as the one definition both the classifier and the splat blend read.</summary>
+        public const float EcotoneBiomeClimateBand = 0.04f;
+
         // ---------------------------------------------------------------------
         //  L-18  Reineke self-thinning. Nmax = k * meanDbh^exponent.
         //  The exponent is close to universal across species; k is the species

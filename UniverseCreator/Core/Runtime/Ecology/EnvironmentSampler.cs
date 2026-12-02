@@ -159,6 +159,7 @@ namespace UniverseCreator.Ecology
         // exactly as before. When present it is the FIRST real source of shore
         // distance, submersion and salt, because no builder ever fills ctx.water.
         private HydroField hydro;
+        private TerrainSystem.WorldGraphWaterInput acceptedWater; // UC-T06-11: immutable accepted geometry takes priority over inferred water.
 
         private float stepM;
         private EnvironmentChannel missing;
@@ -205,6 +206,21 @@ namespace UniverseCreator.Ecology
             hydro = field;
             if (field != null && field.HasAnyWater)
                 missing &= ~EnvironmentChannel.Water;
+        }
+
+        internal void AttachAcceptedWater(TerrainSystem.WorldGraphWaterInput waterInput)
+        {
+            acceptedWater = waterInput;
+            if (waterInput == null) return;
+            if (waterInput.HasSurfaces) missing &= ~EnvironmentChannel.Water;
+            else missing |= EnvironmentChannel.Water;
+        }
+
+        internal bool TryCurrentMetresPerSecond(float x, float z, out float speed)
+        {
+            speed = 0f;
+            if (acceptedWater == null || !acceptedWater.TryStillObservation(x, z, out _, out Vector2 current, out _)) return false;
+            speed = current.magnitude; return true;
         }
 
         /// <summary>
@@ -294,6 +310,7 @@ namespace UniverseCreator.Ecology
             canopy = null;
             climate = null;
             hydro = null;
+            acceptedWater = null; // UC-T06-11: release borrowed accepted-water arrays with the existing sampler lifetime.
             bound = false;
         }
 
@@ -304,6 +321,10 @@ namespace UniverseCreator.Ecology
         /// depend on which chunk asked, and the same tree would then appear in
         /// one chunk and not in its neighbour along the seam.
         /// </summary>
+        /// <param name="worldX">Finite absolute world X coordinate in metres.</param>
+        /// <param name="worldZ">Finite absolute world Z coordinate in metres.</param>
+        /// <returns>The current bound environment; missing channels retain documented defaults and missing flags.</returns>
+        /// <remarks>UC-T06-11: accepted water supplies exact wave-free triangle depth. Proximity outside coverage uses body bounds, and body salinity/spray/substrate remain estimates; no measured salinity or substrate is claimed.</remarks>
         public EnvironmentSample Sample(float worldX, float worldZ)
         {
             EnvironmentSample s = new EnvironmentSample();
@@ -384,6 +405,22 @@ namespace UniverseCreator.Ecology
             h = new HeightStencil();
             h.stepM = stepM;
 
+            // UC-T03-10: accepted ground replaces the pending graph stencil only after this exact revision commits.
+            // Missing edge neighbours extend the centre sample, matching the existing clamped boundary convention.
+            if (hydro != null && hydro.TryAcceptedGround(worldX, worldZ, out groundY))
+            {
+                h.c = groundY;
+                h.nw = AcceptedNeighbour(worldX - stepM, worldZ + stepM, groundY);
+                h.n = AcceptedNeighbour(worldX, worldZ + stepM, groundY);
+                h.ne = AcceptedNeighbour(worldX + stepM, worldZ + stepM, groundY);
+                h.w = AcceptedNeighbour(worldX - stepM, worldZ, groundY);
+                h.e = AcceptedNeighbour(worldX + stepM, worldZ, groundY);
+                h.sw = AcceptedNeighbour(worldX - stepM, worldZ - stepM, groundY);
+                h.s = AcceptedNeighbour(worldX, worldZ - stepM, groundY);
+                h.se = AcceptedNeighbour(worldX + stepM, worldZ - stepM, groundY);
+                return;
+            }
+
             if (height == null)
             {
                 // Stated default: a level plain at the sea surface. Every entry
@@ -411,6 +448,9 @@ namespace UniverseCreator.Ecology
             groundY = h.c;
         }
 
+        private float AcceptedNeighbour(float x, float z, float centre)
+            => hydro.TryAcceptedGround(x, z, out float y) ? y : centre; // UC-T03-10: no pending/older revision in an accepted stencil.
+
         private static Vector3 NormalFrom(in HeightStencil h)
         {
             // The surface normal of a heightfield is (-dz/dx, 1, -dz/dz), taken
@@ -426,6 +466,18 @@ namespace UniverseCreator.Ecology
         private void FillWater(float worldX, float worldZ, float groundY, ref EnvironmentSample s)
         {
             float radius = Mathf.Max(settings.waterSearchRadiusM, 0f);
+            if (acceptedWater != null) // UC-T06-11: an explicit empty capture means absent accepted water, not an inferred lake.
+            {
+                bool covered = acceptedWater.TryStillObservation(worldX, worldZ, out float level, out _, out WaterBodyKind kind);
+                bool nearby = acceptedWater.TryNearestBounds(worldX, worldZ, radius, out float distance, out float nearestY, out WaterBodyKind nearestKind);
+                s.hasWaterInRange = covered || nearby; s.distanceToWaterM = covered ? 0f : distance;
+                s.nearestWaterKind = covered ? kind : nearestKind;
+                s.submergedDepthM = covered ? Mathf.Max(0f, level - groundY) : 0f;
+                s.waterTableDepthM = s.hasWaterInRange ? Mathf.Max(0f, groundY - (covered ? level : nearestY)) : EcoConstants.WaterTableUnreachableDepthMetres;
+                s.saltFraction = s.submergedDepthM > 0f ? EcoMath.BodySalinityFraction(kind) :
+                    EcoMath.SaltSprayFraction(acceptedWater.DistanceToSaltBounds(worldX, worldZ, radius), settings.saltSprayDecayM);
+                return;
+            }
 
             // W1: the whole-world hydrology field is the real water source, because no
             // builder ever fills ctx.water - the probe path below is the pre-W1 fallback
@@ -630,7 +682,7 @@ namespace UniverseCreator.Ecology
             // soft-sediment rooting species out through the existing rockiness gate and
             // leaving the hard bed for holdfast species. Dry ground and the probe-only
             // path (no hydro field) are untouched: SubmergedRockiness returns the base.
-            if (hydro != null && s.submergedDepthM > 0f)
+            if (acceptedWater == null && hydro != null && s.submergedDepthM > 0f) // UC-T06-11: dimensionless inferred scour cannot masquerade as observed m/s or substrate.
                 s.rockiness = HydroExclusion.SubmergedRockiness(
                     s.rockiness, s.submergedDepthM, hydro.BedFlow01(worldX, worldZ));
 

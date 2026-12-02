@@ -3,11 +3,8 @@
 //  Module 1: Terrain Core
 //
 //  File:    UniverseCreatorInspector.cs
-//  Purpose: Inspector for the world root object. Two states:
-//
-//           NO GRAPH  - graph slot, its picker circle, Create Empty / Simple
-//                       Terrain, and nothing else.
-//           GRAPH SET - every world setting reveals itself automatically.
+//  Purpose: Graph assignment guides an unconfigured world; an assigned graph
+//           exposes the saved terrain, streaming and generation settings.
 //
 //  INPUT RULE
 //  ----------
@@ -37,7 +34,6 @@ namespace UniverseCreator.Editor.Inspectors
         private static bool terrainFoldout;
         private static bool layersFoldout;
         private static bool foliageFoldout;
-        private static bool vegPointerFoldout = true;
         private static bool treeLibFoldout;
         private static bool shrubLibFoldout;
         private static bool grassLibFoldout;
@@ -46,6 +42,9 @@ namespace UniverseCreator.Editor.Inspectors
         private static bool performanceFoldout;
         private static bool generationFoldout;
         private static bool statsFoldout;
+        private bool growthPreviewFoldout;
+        private bool preserveInteriorWhenResizing;
+        private Vector2? growthPreviewSize;
 
         // Focus-out text box state. Only one control holds focus, so one buffer.
         private string focusedField = "";
@@ -63,6 +62,12 @@ namespace UniverseCreator.Editor.Inspectors
         // Set once per OnInspectorGUI so the control helpers can record undo.
         private UniverseCreatorObject ucTarget;
         private bool valueChanged;
+
+        // Task 39.2: one temporary mesh form for the selected roster entry.
+        private object meshSourceEntry;
+        private Mesh sourceMesh;
+        private Material[] sourceMaterials = System.Array.Empty<Material>();
+        private string meshSaveProblem;
 
         private void OnEnable()
         {
@@ -95,6 +100,7 @@ namespace UniverseCreator.Editor.Inspectors
             if (uc.IsGenerating) Repaint();
         }
 
+        /// <summary>Shows assignment guidance until a terrain graph is assigned, then saved settings with Undo and the existing regeneration policy.</summary>
         public override void OnInspectorGUI()
         {
             UniverseCreatorObject uc = (UniverseCreatorObject)target;
@@ -107,20 +113,17 @@ namespace UniverseCreator.Editor.Inspectors
             DrawMissingManagerWarning(uc);
             DrawGraphSlot(uc);
 
-            // ================================================================
-            //  COLLAPSED - nothing to configure until a graph exists
-            // ================================================================
+            // UC repair 31: an unassigned world exposes assignment only, without mutating saved terrain or settings.
             if (uc.graph == null)
             {
                 DrawNoGraphState(uc);
                 return;
             }
-
-            // ================================================================
-            //  REVEALED - a graph is assigned, show the whole system
-            // ================================================================
-            EditorGUILayout.Space(8);
-            DrawGraphInfo(uc);
+            else
+            {
+                EditorGUILayout.Space(8);
+                DrawGraphInfo(uc);
+            }
             EditorGUILayout.Space(4);
             DrawWorldSettings(uc);
             EditorGUILayout.Space(4);
@@ -130,8 +133,7 @@ namespace UniverseCreator.Editor.Inspectors
             EditorGUILayout.Space(4);
             DrawLayerSettings(uc);
             EditorGUILayout.Space(4);
-            DrawVegetationLibraryPointer(uc);
-            EditorGUILayout.Space(4);
+            // UC-T06-15: vegetation authoring no longer adds a navigation section to the parent.
             DrawPerformanceSettings(uc);
             EditorGUILayout.Space(4);
             DrawGenerationSettings(uc);
@@ -292,15 +294,7 @@ namespace UniverseCreator.Editor.Inspectors
 
             if (EditorGUI.EndChangeCheck())
             {
-                Undo.RecordObject(uc, "Assign Graph");
-                uc.graph = picked;
-                EditorUtility.SetDirty(uc);
-
-                if (picked != null)
-                {
-                    GraphAssetUtility.Open(picked);
-                    if (uc.autoRegenerate) Regenerate(uc, "Graph assigned - generating terrain");
-                }
+                AssignGraph(uc, picked);
             }
 
             EditorGUILayout.Space(4);
@@ -338,11 +332,12 @@ namespace UniverseCreator.Editor.Inspectors
         {
             EditorGUILayout.Space(8);
             EditorGUILayout.HelpBox(
-                "No graph assigned. World settings stay hidden until this world has a " +
-                "graph to drive.\n\n" +
+                "No terrain graph assigned. Assign a graph to reveal the world and child " +
+                "settings. Saved terrain and settings are retained.\n\n" +
                 "Click the circle on the Graph field to pick an existing graph, or use " +
                 "Create Empty for a fresh one. An empty graph already contains a Height " +
-                "Output node - wire anything into it and terrain appears.",
+                "Output node. Wire a height field into it, then Regenerate; automatic " +
+                "generation follows the saved Auto Regenerate setting.",
                 MessageType.Info);
 
             EditorGUILayout.Space(6);
@@ -378,14 +373,24 @@ namespace UniverseCreator.Editor.Inspectors
                 return;
             }
 
-            Undo.RecordObject(uc, "Create Graph");
-            uc.graph = created;
-            EditorUtility.SetDirty(uc);
-
-            GraphAssetUtility.Open(created);
+            AssignGraph(uc, created);
             EditorGUIUtility.PingObject(created);
+        }
 
-            if (uc.autoRegenerate) Regenerate(uc, "Graph created - generating terrain");
+        /// <summary>UC repair 31: shares graph assignment across parent and attached child Inspectors without a second rebuild policy.</summary>
+        /// <param name="uc">Non-null world whose saved graph is edited.</param>
+        /// <param name="picked">Assigned graph, including an empty asset, or null to clear the binding without destroying terrain.</param>
+        /// <param name="openGraph">Whether to open the assigned asset's editor; false supports noninteractive authoring checks.</param>
+        /// <remarks>Records Undo and marks the world dirty. A non-null assignment regenerates only when Auto Regenerate is enabled.</remarks>
+        /// <exception cref="System.ArgumentNullException">The world is null.</exception>
+        internal static void AssignGraph(UniverseCreatorObject uc, Graph picked, bool openGraph = true)
+        {
+            if (uc == null) throw new System.ArgumentNullException(nameof(uc));
+            if (uc.graph == picked) return;
+            Undo.RecordObject(uc, "Assign Graph"); uc.graph = picked; EditorUtility.SetDirty(uc);
+            if (picked == null) return;
+            if (openGraph) GraphAssetUtility.Open(picked);
+            if (uc.autoRegenerate) Regenerate(uc, "Graph assigned - generating terrain");
         }
 
         // =====================================================================
@@ -454,6 +459,19 @@ namespace UniverseCreator.Editor.Inspectors
 
             EditorGUI.indentLevel++;
 
+            // UC-T08-15: the existing preset authority must be reachable in the custom inspector.
+            EditorGUI.BeginChangeCheck();
+            var preset = (UCWorldPreset)EditorGUILayout.ObjectField(
+                new GUIContent("World Preset", "Optional overrides for seed, world size, height and resolution. Clearing restores the original component values."),
+                uc.worldPreset, typeof(UCWorldPreset), false);
+            if (EditorGUI.EndChangeCheck())
+            {
+                Undo.RecordObject(uc, "Change World Preset");
+                uc.worldPreset = preset;
+                uc.ApplyWorldPreset();
+                valueChanged = true;
+            }
+
             // Seed drives every noise node's sub-seed, so it gets a roll button.
             EditorGUILayout.BeginHorizontal();
             IntBox("Seed", "uc.seed", ref uc.seed, int.MinValue, int.MaxValue,
@@ -475,6 +493,13 @@ namespace UniverseCreator.Editor.Inspectors
             // Snaps to 2^n+1 in ValidateSettings: Unity's TerrainData takes nothing else.
             IntBox("Resolution", "uc.resolution", ref uc.resolution, 33, 4097,
                    "Heightmap samples per chunk side. Snaps to 2^n+1.");
+
+#if UNITY_EDITOR_WIN
+            Toggle("Native Thermal Erosion", ref uc.useNativeThermalErosion,
+                "Optional Windows Editor kernel for subsequent rebuilds. C# runs automatically if the kernel is unavailable.");
+            ReadOnlyRow("Thermal Erosion", !uc.useNativeThermalErosion ? "Managed (off)" :
+                EditorApplication.isPlayingOrWillChangePlaymode ? "Managed (Play mode)" : ThermalErosionNative.Status);
+#endif
 
             Vector2Row("World Offset", ref uc.worldOriginOffset,
                        "Slides the sampling window through the noise field without moving the object.");
@@ -517,6 +542,7 @@ namespace UniverseCreator.Editor.Inspectors
                         "Metres per tile - the authored value. Chunk count follows from this and world size.");
             uc.ValidateSettings();
             ReadOnlyRow("Chunks Per Side", uc.chunkCountPerSide + " (derived from world size / chunk size)");
+            DrawTerrainGrowthPreview(uc);
 
             // Hybrid streaming toggle. On by default; only engages when the world is
             // bigger than the resident window, so a small world stays whole and pays
@@ -541,8 +567,34 @@ namespace UniverseCreator.Editor.Inspectors
                       "Side length of the full-fidelity centre square of the resident window.");
             IntSlider("Buffer Ring Width", "uc.bufferRingWidth", ref uc.bufferRingWidth, 0, 3,
                       "Extra rings generated ahead of the camera so streaming never shows a seam.");
+            // UC-T09-04: authored presentation and collision limits use the same residency owner.
+            IntSlider("Visibility Radius (cells)", "uc.visibilityRadiusCells", ref uc.visibilityRadiusCells, -1,
+                      UniverseCreatorObject.MaxResidentWindowPerSide + 3,
+                      "-1 retains the resident/buffer radius. Otherwise draws only this radius within residency; Visible demands can extend it.");
+            IntSlider("Collision Radius (cells)", "uc.collisionRadiusCells", ref uc.collisionRadiusCells, -1,
+                      UniverseCreatorObject.MaxResidentWindowPerSide + 3,
+                      "-1 retains visible-LOD collision. Smaller values require the host to await accepted landing/collision demand before travel.");
             FloatSlider("Recentre Threshold", "uc.recenterThreshold", ref uc.recenterThreshold, 0f, 1f, "F2",
                         "Fraction of a chunk the player may cross before the grid shifts.");
+            // UC-T08-15: these existing consumers were omitted by the custom inspector.
+            Toggle("Frustum First Build Order", ref uc.frustumFirstBuildOrder,
+                   "Prioritize pending cells visible to the main camera; does not change terrain detail.");
+            Toggle("Load Unload Hysteresis", ref uc.loadUnloadHysteresis,
+                   "Retain cells at the streaming boundary to reduce repeated loading when the focus moves back and forth.");
+
+            // UC-T09-04: native retirement is explicit because revisiting trades retained native memory for uploads.
+            Toggle("Retire Dormant Terrain", ref uc.retireDormantTerrain,
+                      "Capture native painting, holes and foliage before retirement; revisit waits for accepted native restoration.");
+            if (uc.retireDormantTerrain)
+            {
+                IntSlider("Dormant Cache (MiB)", "uc.dormantTerrainBudgetMiB", ref uc.dormantTerrainBudgetMiB, 8, 256,
+                          "Per-world capture cap, including scratch. Refused cells retain their native content; shared ProductMemory still applies.");
+                IntSlider("Distant Terrain Radius (cells)", "uc.farTerrainRadiusCells", ref uc.farTerrainRadiusCells, 0, 32,
+                          "Zero disables. At most 16 saved dormant terrains draw beyond residency, with unchanged heights/holes, area-filtered paint and no foliage or collision.");
+                if (uc.farTerrainRadiusCells > 0)
+                    IntSlider("Distant Terrain Cache (MiB)", "uc.farTerrainBudgetMiB", ref uc.farTerrainBudgetMiB, 8, 128,
+                              "Shared ProductMemory also caps these native display views. Refusals are shown on Chunk Manager; near content is preserved.");
+            }
 
             EditorGUILayout.Space(2);
             InfoRow(string.Format("Chunk size: {0:F0} m   |   {1} tiles total   |   resident {2} + buffer {3}",
@@ -550,6 +602,57 @@ namespace UniverseCreator.Editor.Inspectors
                                   uc.residentWindowPerSide * uc.residentWindowPerSide, uc.GetBufferChunkCount()));
 
             EditorGUI.indentLevel--;
+        }
+
+        // UC-T09-04: planning edits stay local until the explicit expansion action.
+        private void DrawTerrainGrowthPreview(UniverseCreatorObject world)
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode) return;
+            growthPreviewFoldout = EditorGUILayout.Foldout(growthPreviewFoldout, "World Expansion", true);
+            if (!growthPreviewFoldout) return;
+
+            preserveInteriorWhenResizing = EditorGUILayout.Toggle(
+                new GUIContent("Preserve interior when resizing",
+                    "Keep the accepted interior and rebuild the affected border together with the new rows and columns."),
+                preserveInteriorWhenResizing);
+            if (!preserveInteriorWhenResizing) return;
+
+            TerrainGridLayout current = world.GetTerrainGrid();
+            Vector2 currentSize = new Vector2(current.Cells.size.x, current.Cells.size.z) * current.CellSize;
+            Vector2 target = growthPreviewSize ?? currentSize;
+            EditorGUI.BeginChangeCheck();
+            target.x = EditorGUILayout.DelayedFloatField("Target Width (m, X)", target.x);
+            target.y = EditorGUILayout.DelayedFloatField("Target Length (m, Z)", target.y);
+            if (EditorGUI.EndChangeCheck()) growthPreviewSize = target;
+            if (GUILayout.Button("Reset Preview"))
+            {
+                growthPreviewSize = null;
+                target = currentSize;
+            }
+
+            if (TerrainGrowthPlan.TryCreate(current, target.x, target.y, out var plan, out string reason))
+            {
+                Coord cells = plan.Target.Cells.size;
+                ReadOnlyRow("Actual Size", $"{cells.x * current.CellSize:0.##} × {cells.z * current.CellSize:0.##} m");
+                ReadOnlyRow("Chunks (X × Z)", $"{cells.x} × {cells.z}");
+                ReadOnlyRow("New Chunks", plan.AddedCount.ToString());
+                ReadOnlyRow("Border Chunks to Rebuild", plan.RebuildCount.ToString());
+                ReadOnlyRow("Chunks to Keep", plan.Protected.Count.ToString());
+                var manager = world.Chunks;
+                bool canStart = world.graph != null && manager != null && !world.IsGenerating && !manager.IsGenerating;
+                using (new EditorGUI.DisabledScope(!canStart))
+                {
+                    if (GUILayout.Button("Expand World") && Regenerate(world, "World expansion", plan))
+                        growthPreviewSize = null;
+                }
+                if (!canStart)
+                    EditorGUILayout.HelpBox("Expansion requires an idle chunk manager and a terrain graph.", MessageType.Info);
+            }
+            else if (target != currentSize)
+            {
+                EditorGUILayout.HelpBox(reason, MessageType.Warning);
+            }
+            EditorGUILayout.HelpBox("Enter a larger width or length. Expansion adds whole chunks at the current chunk size.", MessageType.Info);
         }
 
         // =====================================================================
@@ -670,7 +773,7 @@ namespace UniverseCreator.Editor.Inspectors
         // =====================================================================
 
         // =====================================================================
-        //  VEGETATION LIBRARY - LIVES ON THE MANAGER, POINTED TO FROM HERE
+        //  VEGETATION LIBRARY - HOSTED BY THE MANAGER
         //
         //  The five vegetation sections (foliage render settings, the four
         //  prototype lists, and the scatter budgets) used to draw inline in this
@@ -678,47 +781,9 @@ namespace UniverseCreator.Editor.Inspectors
         //  inspector, which hosts THIS editor's own drawing code through
         //  DrawHostedVegetationLibrary - so there is exactly one editor, one set
         //  of load-bearing slider/focus-out/drag-commit helpers, and no second
-        //  copy to drift out of sync. The world inspector shows only a pointer.
+        //  copy to drift out of sync. UC-T06-15 removes the parent's navigation
+        //  section; keep this hosted editor until the shared graph authoring is migrated.
         // =====================================================================
-
-        /// <summary>
-        /// Replaces the inline vegetation sections on the world inspector with a
-        /// one-click jump to the manager that now hosts them.
-        /// </summary>
-        private void DrawVegetationLibraryPointer(UniverseCreatorObject uc)
-        {
-            vegPointerFoldout = Section(vegPointerFoldout, "Vegetation & Scatter", "View_LOD_High",
-                                        UCInspectorUI.HeaderAmber);
-            if (!vegPointerFoldout) return;
-
-            EditorGUI.indentLevel++;
-
-            UCVegetationSystemManager veg = UCVegetationSystemManager.ForWorld(uc.transform);
-
-            if (veg != null)
-            {
-                EditorGUILayout.HelpBox(
-                    "Trees, shrubs, grass, rocks and objects, their scatter budgets and the " +
-                    "foliage render settings are edited on the Vegetation manager for this world.",
-                    MessageType.Info);
-
-                if (GUILayout.Button("Edit on Vegetation Manager"))
-                {
-                    Selection.activeGameObject = veg.gameObject;
-                    EditorGUIUtility.PingObject(veg.gameObject);
-                }
-            }
-            else
-            {
-                EditorGUILayout.HelpBox(
-                    "No Vegetation manager under this world, so there is nowhere to edit the " +
-                    "scatter library. Add a Vegetation system to this world to author trees, " +
-                    "shrubs, grass and objects.",
-                    MessageType.Warning);
-            }
-
-            EditorGUI.indentLevel--;
-        }
 
         /// <summary>
         /// Draws the whole vegetation-authoring surface - foliage render settings,
@@ -730,6 +795,17 @@ namespace UniverseCreator.Editor.Inspectors
         /// </summary>
         public void DrawHostedVegetationLibrary(UniverseCreatorObject uc)
         {
+            DrawVegetationLibrary(uc, null, 0);
+        }
+
+        /// <summary>Edits one existing world-owned prototype through the Inspector's Undo and Apply workflow.</summary>
+        internal void DrawSelectedVegetationPrototype(UniverseCreatorObject uc, UCScatterKind kind, int slot)
+        {
+            DrawVegetationLibrary(uc, kind, slot);
+        }
+
+        private void DrawVegetationLibrary(UniverseCreatorObject uc, UCScatterKind? kind, int slot)
+        {
             if (uc == null) return;
 
             // This editor is a cached second instance owned by the manager; its
@@ -738,17 +814,18 @@ namespace UniverseCreator.Editor.Inspectors
             ucTarget = uc;
             valueChanged = false;
 
-            DrawFoliageSettings(uc);
-            EditorGUILayout.Space(4);
-            DrawTreeLibrary(uc);
-            EditorGUILayout.Space(4);
-            DrawShrubLibrary(uc);
-            EditorGUILayout.Space(4);
-            DrawGrassLibrary(uc);
-            EditorGUILayout.Space(4);
-            DrawObjectLibrary(uc);
-            EditorGUILayout.Space(4);
-            DrawScatterBudgets(uc);
+            // UC-T06-09: compare inputs only on an editing event, avoiding prototype serialization on idle Layout/Repaint.
+            bool compareAppearance = Event.current.type != EventType.Layout && Event.current.type != EventType.Repaint;
+            ulong placementBefore = compareAppearance ? ScatterApplier.PlacementLibraryHash(uc.scatterLibrary) : 0;
+            if (!kind.HasValue) DrawFoliageSettings(uc);
+            bool foliageChanged = valueChanged;
+            // Task 39.3: the browser hosts the same form and commits as the Inspector.
+            int? selected = kind.HasValue ? slot : (int?)null;
+            if (!kind.HasValue || kind == UCScatterKind.Tree) DrawTreeLibrary(uc, selected);
+            if (!kind.HasValue || kind == UCScatterKind.Shrub) DrawShrubLibrary(uc, selected);
+            if (!kind.HasValue || kind == UCScatterKind.Detail) DrawGrassLibrary(uc, selected);
+            if (!kind.HasValue || kind == UCScatterKind.Object) DrawObjectLibrary(uc, selected);
+            if (!kind.HasValue) DrawScatterBudgets(uc);
 
             // Same commit contract as the inline path: validate, dirty, and only
             // regenerate when the world opts into auto-regeneration. But this is the
@@ -761,7 +838,15 @@ namespace UniverseCreator.Editor.Inspectors
             {
                 uc.ValidateSettings();
                 EditorUtility.SetDirty(uc);
-                if (uc.autoRegenerate) Rescatter(uc, "Vegetation changed - re-scattering");
+                if (uc.autoRegenerate)
+                {
+                    var vegetation = UCVegetationSystemManager.ForWorld(uc.transform);
+                    if (compareAppearance && !foliageChanged && vegetation != null &&
+                        placementBefore == ScatterApplier.PlacementLibraryHash(uc.scatterLibrary))
+                        vegetation.MarkAppearanceDirty(); // UC-T06-09: native tint/wind update preserves plant/collider instances.
+                    else if (!uc.TryGetComponent<UCWorldGraphBindings>(out var bindings) || bindings.VegetationGraph == null)
+                        Rescatter(uc, "Vegetation changed - re-scattering"); // UC-T06-15: bound graph placement edits remain pending until explicit Run / Apply.
+                }
             }
         }
 
@@ -830,23 +915,22 @@ namespace UniverseCreator.Editor.Inspectors
         //  same prefab in the object list becomes something you bump into.
         // =====================================================================
 
-        private void DrawTreeLibrary(UniverseCreatorObject uc)
+        private void DrawTreeLibrary(UniverseCreatorObject uc, int? selected)
         {
-            treeLibFoldout = Section(treeLibFoldout, "Trees", "View_LOD_High",
-                                     UCInspectorUI.HeaderGreen);
-            if (!treeLibFoldout) return;
+            if (!selected.HasValue)
+            {
+                EditorGUILayout.Space(4);
+                treeLibFoldout = Section(treeLibFoldout, "Trees", "View_LOD_High", UCInspectorUI.HeaderGreen);
+                if (!treeLibFoldout) return;
+            }
 
             EditorGUI.indentLevel++;
 
-            // One lookup per section rather than one per prototype: ForWorld walks the
-            // hierarchy, and a thirty-species library would walk it thirty times.
-            UCVegetationSystemManager veg = UCVegetationSystemManager.ForWorld(uc.transform);
-
             List<TreePrototypeDef> list = uc.scatterLibrary.trees;
-            ListCount("Tree Count", "Tree prototypes a Tree Scatter node can choose between. "
+            if (!selected.HasValue) ListCount("Tree Count", "Tree prototypes a Tree Scatter node can choose between. "
                     + "Index 0 is what a node with no prototype set uses.", list, 32);
 
-            for (int i = 0; i < list.Count; i++)
+            for (int i = selected.GetValueOrDefault(); i < list.Count && (!selected.HasValue || selected == i); i++)
             {
                 TreePrototypeDef t = list[i];
                 if (t == null) { list[i] = t = new TreePrototypeDef(); }
@@ -858,6 +942,7 @@ namespace UniverseCreator.Editor.Inspectors
                 ObjectSlot("Prefab", ref t.prefab,
                            "The tree prefab. Needs a LOD Group or a SpeedTree/Nature shader to "
                          + "billboard properly at distance.");
+                DrawMeshSource(t, ref t.prefab);
 
                 // The only wind control a tree gets. Unity's tree renderer takes one
                 // bend factor and drives the canopy with it - there is no separate
@@ -868,6 +953,7 @@ namespace UniverseCreator.Editor.Inspectors
 
                 Vector2Row("Width Scale", ref t.widthScale, "Random trunk width range.");
                 Vector2Row("Height Scale", ref t.heightScale, "Random trunk height range.");
+                DrawPrototypeVariation(ref t.variation); // UC-T06-08: one shared prototype form, hosted by the existing vegetation owner.
 
                 FloatSlider("Max Slope", "tree" + i + ".slope", ref t.maxSlope, 0f, 90f, "F0",
                             "Rejected on ground steeper than this.");
@@ -876,10 +962,7 @@ namespace UniverseCreator.Editor.Inspectors
                 if (t.prefab == null)
                     InfoRow("No prefab — this slot is skipped when the world builds.");
 
-                // V-50 and V-53. The species envelope, drawn by the one shared drawer.
-                // The vegetation inspector links to this object rather than repeating the
-                // list, so there is exactly one place in the UI to author a species.
-                UCEcoEnvelopeDrawer.Draw(uc, t.eco, t.prefab, UCScatterKind.Tree, i, veg);
+                DrawPrototypeSpecies(uc, selected, UCScatterKind.Tree, i, t.eco, t.prefab);
 
                 if (RemoveButton()) { list.RemoveAt(i); valueChanged = true; break; }
             }
@@ -890,23 +973,43 @@ namespace UniverseCreator.Editor.Inspectors
             EditorGUI.indentLevel--;
         }
 
-        private void DrawShrubLibrary(UniverseCreatorObject uc)
+        // UC-T06-08: authoring overlays existing node/species controls; a missing legacy block stays neutral until explicitly enabled.
+        private void DrawPrototypeVariation(ref ScatterPrototypeVariation variation)
         {
-            shrubLibFoldout = Section(shrubLibFoldout, "Shrubs & Bushes", "View_LOD_High",
-                                      UCInspectorUI.HeaderTeal);
-            if (!shrubLibFoldout) return;
+            bool enabled = variation != null && variation.enabled;
+            Toggle("Prototype Variation", ref enabled, "Additional stable size/yaw variation from each full world/layer/prototype key. Candidate positions stay fixed.");
+            if (variation == null)
+            {
+                if (!enabled) return;
+                variation = new ScatterPrototypeVariation();
+            }
+            variation.enabled = enabled;
+            if (!enabled) return;
+            Vector2Row("Overall Scale Range", ref variation.scaleRange, "Positive unitless multipliers on existing node/species/prototype sizing. 1,1 keeps it.");
+            EnumRow("Scale Distribution", ref variation.scaleDistribution, "Uniform fills the range equally; Triangular concentrates near its midpoint.");
+            Vector2Row("Yaw Offset (degrees)", ref variation.yawOffsetDegrees, "Additional local heading range, -360 to 360 degrees. 0,0 retains the node/process heading.");
+            try { variation.Validate(); }
+            catch (System.InvalidOperationException error) { EditorGUILayout.HelpBox(error.Message, MessageType.Error); }
+        }
+
+        private void DrawShrubLibrary(UniverseCreatorObject uc, int? selected)
+        {
+            if (!selected.HasValue)
+            {
+                EditorGUILayout.Space(4);
+                shrubLibFoldout = Section(shrubLibFoldout, "Shrubs & Bushes", "View_LOD_High", UCInspectorUI.HeaderTeal);
+                if (!shrubLibFoldout) return;
+            }
 
             EditorGUI.indentLevel++;
 
             InfoRow("Woody at the base, soft to walk through. Separate from trees and from grass.");
 
-            UCVegetationSystemManager veg = UCVegetationSystemManager.ForWorld(uc.transform);
-
             List<ShrubPrototypeDef> list = uc.scatterLibrary.shrubs;
-            ListCount("Shrub Count", "Shrub prototypes a Shrub Scatter node can choose between.",
+            if (!selected.HasValue) ListCount("Shrub Count", "Shrub prototypes a Shrub Scatter node can choose between.",
                       list, 32);
 
-            for (int i = 0; i < list.Count; i++)
+            for (int i = selected.GetValueOrDefault(); i < list.Count && (!selected.HasValue || selected == i); i++)
             {
                 ShrubPrototypeDef s = list[i];
                 if (s == null) { list[i] = s = new ShrubPrototypeDef(); }
@@ -918,6 +1021,7 @@ namespace UniverseCreator.Editor.Inspectors
                 ObjectSlot("Prefab", ref s.prefab,
                            "The bush prefab. Use a material on UniverseCreator/WindDetail to get "
                          + "the shrub motion model and the walk-through squeeze.");
+                DrawMeshSource(s, ref s.prefab);
                 FloatSlider("Weight", "shrub" + i + ".weight", ref s.weight, 0f, 8f, "F2",
                             "Relative chance of this prototype being picked.");
 
@@ -964,6 +1068,7 @@ namespace UniverseCreator.Editor.Inspectors
                             "Sinks it into the soil so it does not balance on the surface.");
                 FloatSlider("Normal Align", "shrub" + i + ".align", ref s.normalAlignment, 0f, 1f, "F2",
                             "Tilts it toward the ground normal. 0 stands every bush upright.");
+                DrawPrototypeVariation(ref s.variation); // UC-T06-08: stable per-prototype variation shares saved/Undo-backed authoring.
                 FloatSlider("Max Slope", "shrub" + i + ".slope", ref s.maxSlope, 0f, 90f, "F0",
                             "Rejected on ground steeper than this.");
                 AltitudeBand("shrub" + i, ref s.minAltitude, ref s.maxAltitude);
@@ -976,8 +1081,7 @@ namespace UniverseCreator.Editor.Inspectors
                 if (s.prefab == null)
                     InfoRow("No prefab — this slot is skipped when the world builds.");
 
-                // The species envelope. Same shared drawer as the tree list above.
-                UCEcoEnvelopeDrawer.Draw(uc, s.eco, s.prefab, UCScatterKind.Shrub, i, veg);
+                DrawPrototypeSpecies(uc, selected, UCScatterKind.Shrub, i, s.eco, s.prefab);
 
                 if (RemoveButton()) { list.RemoveAt(i); valueChanged = true; break; }
             }
@@ -988,42 +1092,44 @@ namespace UniverseCreator.Editor.Inspectors
             EditorGUI.indentLevel--;
         }
 
-        private void DrawGrassLibrary(UniverseCreatorObject uc)
+        private void DrawGrassLibrary(UniverseCreatorObject uc, int? selected)
         {
-            grassLibFoldout = Section(grassLibFoldout, "Grass & Detail", "View_LOD_High",
-                                      UCInspectorUI.HeaderAmber);
-            if (!grassLibFoldout) return;
+            if (!selected.HasValue)
+            {
+                EditorGUILayout.Space(4);
+                grassLibFoldout = Section(grassLibFoldout, "Grass & Detail", "View_LOD_High", UCInspectorUI.HeaderAmber);
+                if (!grassLibFoldout) return;
+            }
 
             EditorGUI.indentLevel++;
 
             InfoRow("No colliders and no rigidbodies. Parting is done in the shader, so it is free.");
 
-            UCVegetationSystemManager veg = UCVegetationSystemManager.ForWorld(uc.transform);
-
             List<DetailPrototypeDef> list = uc.scatterLibrary.details;
-            ListCount("Detail Count", "Grass and detail prototypes. Terrain detail layers index "
+            if (!selected.HasValue) ListCount("Detail Count", "Grass and detail prototypes. Terrain detail layers index "
                     + "these in order, so element 0 is detail layer 0.", list, 32);
 
-            for (int i = 0; i < list.Count; i++)
+            for (int i = selected.GetValueOrDefault(); i < list.Count && (!selected.HasValue || selected == i); i++)
             {
                 DetailPrototypeDef d = list[i];
                 if (d == null) { list[i] = d = new DetailPrototypeDef(); }
 
-                string name = d.prefabMesh != null ? d.prefabMesh.name
-                            : d.billboardTexture != null ? d.billboardTexture.name : null;
+                var source = d.RenderSource;
+                string name = source != null ? source.name : null;
 
                 EditorGUILayout.Space(2);
                 EditorGUILayout.LabelField(EntryTitle("Detail", i, name), EditorStyles.miniBoldLabel);
 
                 ObjectSlot("Mesh Prototype", ref d.prefabMesh,
                            "Detail mesh. Takes precedence over the billboard texture.");
+                DrawMeshSource(d, ref d.prefabMesh, nativeDetail: true);
                 ObjectSlot("Billboard", ref d.billboardTexture,
                            "Used when no mesh is set. Cheapest grass there is.");
 
                 FloatSlider("Density /m²", "det" + i + ".den", ref d.densityPerSquareMetre,
                             0f, 64f, "F1", "Instances per square metre at full mask weight.");
-                Vector2Row("Width", ref d.width, "Random width range.");
-                Vector2Row("Height", ref d.height, "Random height range.");
+                Vector2Row("Width (m)", ref d.width, "Positive finite native detail width range, in metres."); // UC-T06-16: native detail sizing is distinct from woody allometry.
+                Vector2Row("Height (m)", ref d.height, "Positive finite native detail height range, in metres.");
 
                 ColorRow("Healthy Colour", ref d.healthyColour, "Tint where the mask is strong.");
                 ColorRow("Dry Colour", ref d.dryColour, "Tint where the mask is weak.");
@@ -1048,19 +1154,19 @@ namespace UniverseCreator.Editor.Inspectors
 
                 EditorGUILayout.LabelField("Placement", EditorStyles.miniLabel);
                 Toggle("Align To Ground", ref d.alignToGround,
-                       "Lays the billboard against the surface instead of standing it upright.");
+                       "Uses the native detail alignment strength below; zero stays upright and one follows the final surface normal.");
+                if (d.alignToGround) FloatSlider("Ground Align Strength", "det" + i + ".groundAlign", ref d.groundAlignStrength, 0f, 1f, "F2",
+                    "Fraction of final native terrain normal alignment. A partial lean keeps blades standing on slopes."); // UC-T06-16: expose the existing saved/native consumer.
                 Toggle("GPU Instancing", ref d.useInstancing,
                        "Off falls back to per-patch batching.");
                 FloatSlider("Max Slope", "det" + i + ".slope", ref d.maxSlope, 0f, 90f, "F0",
                             "Rejected on ground steeper than this.");
                 AltitudeBand("det" + i, ref d.minAltitude, ref d.maxAltitude);
 
-                if (d.prefabMesh == null && d.billboardTexture == null)
+                if (d.RenderSource == null)
                     InfoRow("No mesh and no billboard — this slot is skipped when the world builds.");
 
-                // The species envelope. The thumbnail takes the mesh prototype, because a
-                // billboard texture is not a GameObject and has no asset preview to draw.
-                UCEcoEnvelopeDrawer.Draw(uc, d.eco, d.prefabMesh, UCScatterKind.Detail, i, veg);
+                DrawPrototypeSpecies(uc, selected, UCScatterKind.Detail, i, d.eco, d.RenderSource);
 
                 if (RemoveButton()) { list.RemoveAt(i); valueChanged = true; break; }
             }
@@ -1071,23 +1177,24 @@ namespace UniverseCreator.Editor.Inspectors
             EditorGUI.indentLevel--;
         }
 
-        private void DrawObjectLibrary(UniverseCreatorObject uc)
+        private void DrawObjectLibrary(UniverseCreatorObject uc, int? selected)
         {
-            objectLibFoldout = Section(objectLibFoldout, "Rocks & Props", "View_LOD_High",
-                                       UCInspectorUI.HeaderGrey);
-            if (!objectLibFoldout) return;
+            if (!selected.HasValue)
+            {
+                EditorGUILayout.Space(4);
+                objectLibFoldout = Section(objectLibFoldout, "Rocks & Props", "View_LOD_High", UCInspectorUI.HeaderGrey);
+                if (!objectLibFoldout) return;
+            }
 
             EditorGUI.indentLevel++;
 
             InfoRow("Solid colliders, no wind. A prop here is something you bump into.");
 
-            UCVegetationSystemManager veg = UCVegetationSystemManager.ForWorld(uc.transform);
-
             List<ObjectPrototypeDef> list = uc.scatterLibrary.objects;
-            ListCount("Object Count", "Prop prototypes an Object Scatter node can choose between.",
+            if (!selected.HasValue) ListCount("Object Count", "Prop prototypes an Object Scatter node can choose between.",
                       list, 32);
 
-            for (int i = 0; i < list.Count; i++)
+            for (int i = selected.GetValueOrDefault(); i < list.Count && (!selected.HasValue || selected == i); i++)
             {
                 ObjectPrototypeDef o = list[i];
                 if (o == null) { list[i] = o = new ObjectPrototypeDef(); }
@@ -1099,10 +1206,11 @@ namespace UniverseCreator.Editor.Inspectors
                 ObjectSlot("Prefab", ref o.prefab, "The prop prefab, colliders and all.");
                 FloatSlider("Weight", "obj" + i + ".weight", ref o.weight, 0f, 8f, "F2",
                             "Relative chance of this prototype being picked.");
-                FloatSlider("Embed Depth", "obj" + i + ".embed", ref o.embedDepth, 0f, 1f, "F2",
-                            "Sinks it into the ground so it does not float on a slope.");
+                FloatSlider("Embed Depth (m)", "obj" + i + ".embed", ref o.embedDepth, 0f, 1f, "F2",
+                            "Local metres of ground embedding before instance scale; geological clustering and substrate rules remain on the consuming Rock/Debris graph node."); // UC-T06-16: deposit controls use their existing graph/process owner.
                 FloatSlider("Normal Align", "obj" + i + ".align", ref o.normalAlignment, 0f, 1f, "F2",
                             "Tilts it toward the ground normal. 1 lies a rock flat on a hillside.");
+                DrawPrototypeVariation(ref o.variation); // UC-T06-08: generic/deposit owners retain category-appropriate controls.
                 EnumRow("Instancing", ref o.eco.instancingPolicy,
                         "Draw instanced instead of spawning a GameObject: no collider and no "
                       + "transform, far cheaper past a few thousand. Always batches from the "
@@ -1118,9 +1226,7 @@ namespace UniverseCreator.Editor.Inspectors
                 if (o.prefab == null)
                     InfoRow("No prefab — this slot is skipped when the world builds.");
 
-                // The species envelope. Stone and props carry one too: it is what decides
-                // whether a boulder belongs on this slope, not only where a plant grows.
-                UCEcoEnvelopeDrawer.Draw(uc, o.eco, o.prefab, UCScatterKind.Object, i, veg);
+                DrawPrototypeSpecies(uc, selected, UCScatterKind.Object, i, o.eco, o.prefab);
 
                 if (RemoveButton()) { list.RemoveAt(i); valueChanged = true; break; }
             }
@@ -1129,6 +1235,16 @@ namespace UniverseCreator.Editor.Inspectors
                 InfoRow("No object prototypes. Object Scatter nodes will place nothing.");
 
             EditorGUI.indentLevel--;
+        }
+
+        private static void DrawPrototypeSpecies(UniverseCreatorObject world, int? selected, UCScatterKind kind,
+                                                 int slot, Ecology.EcoEnvelope ecology, UnityEngine.Object source)
+        {
+            // Task 39.4a: keep species authoring on the browser's selected slot.
+            if (selected.HasValue)
+                UCEcoEnvelopeDrawer.Draw(world, ecology, source, kind, slot, UCVegetationSystemManager.ForWorld(world.transform));
+            else if (GUILayout.Button("Edit Species in Plant Browser", EditorStyles.miniButton))
+                VegetationPlantBrowser.Open(world, kind, slot);
         }
 
         // Per-chunk ceilings. Separate section because they are platform budgets,
@@ -1280,6 +1396,41 @@ namespace UniverseCreator.Editor.Inspectors
 
             InfoRow(string.Format("Effective resolution: {0} x {0}", uc.GetChunkResolution()));
 
+            // UC-T08-15: expose serialized scheduler limits through their existing owner.
+            serializedObject.Update();
+            EditorGUI.BeginChangeCheck();
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("chunkCommitBudgetMs"),
+                new GUIContent("Chunk Commit Budget (ms)", "Main-thread commit budget, 0.1 to 16 ms; a single native Unity upload can exceed this soft budget."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("productMemoryBudgetMiB"),
+                new GUIContent("Generated Payload Budget (MiB)", "Minimum 16 MiB. Applied live. Excludes imported content and driver overhead."));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("productMemoryAuto"),
+                new GUIContent("Auto-fit Budget", "Raise the budget to the recommended minimum for this grid/resolution (never above half of system RAM)."));
+            if (EditorGUI.EndChangeCheck())
+            {
+                var budget = serializedObject.FindProperty("chunkCommitBudgetMs");
+                budget.floatValue = float.IsNaN(budget.floatValue) || float.IsInfinity(budget.floatValue) ? 4f : Mathf.Clamp(budget.floatValue, 0.1f, 16f);
+                var memory = serializedObject.FindProperty("productMemoryBudgetMiB");
+                memory.intValue = Mathf.Max(16, memory.intValue);
+                serializedObject.ApplyModifiedProperties();
+                uc.RefreshProductMemoryLimit(); // Task 38: resize the live owner without requesting terrain generation.
+            }
+            InfoRow("Effective payload budget: " + (uc.ProductMemory.LimitBytes / (1024 * 1024)) + " MiB");
+
+            EditorGUI.BeginChangeCheck();
+            if (!Application.isPlaying && uc.graph != null && uc.chunkCountPerSide > UniverseCreatorObject.WholeWorldClampGridSide)
+            {
+                EditorGUILayout.PropertyField(serializedObject.FindProperty("fullDetailLargeWorld"),
+                    new GUIContent("Full-Detail Disk-Backed Rebuild", "Save every cell at the selected height resolution. Keep native terrain around the Chunk Manager focus in the Editor."));
+            }
+            EditorGUILayout.HelpBox("Planning estimate for this world: " + uc.RecommendedProductMemoryMiB() + " MiB (native terrain plus working headroom).", MessageType.None);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("progressiveChunkReveal"),
+                new GUIContent("Progressive Chunk Reveal", "Show each accepted ground chunk during an editor rebuild. Water and dependent content still wait for settlement."));
+            if (EditorGUI.EndChangeCheck())
+            {
+                serializedObject.ApplyModifiedProperties();
+                valueChanged = true;
+            }
+
             EditorGUI.indentLevel--;
         }
 
@@ -1299,6 +1450,25 @@ namespace UniverseCreator.Editor.Inspectors
                    "Regenerate whenever a setting is committed. Off means only the button generates.");
             Toggle("Wireframe Preview", ref uc.showWireframePreview,
                    "Show a low-poly stand-in while the real chunk is still generating.");
+            Toggle("Capture Manual Edits On Regenerate", ref uc.captureManualEditsOnRegenerate,
+                   "Keep hand-sculpted heights on rebuild. Leave off when external tools edit terrain; explicitly Capture Manual Edits on Chunk Manager instead.");
+            EditorGUILayout.LabelField("External Terrain Edits", EditorStyles.boldLabel);
+            // UC-T08-15: expose active corridor limits, committing once with Unity's serialized Undo.
+            serializedObject.Update();
+            EditorGUI.BeginChangeCheck();
+            var flatten = serializedObject.FindProperty("maxPluginFlattenHalfWidthM");
+            var blend = serializedObject.FindProperty("maxPluginBlendBeyondFlattenM");
+            flatten.floatValue = EditorGUILayout.DelayedFloatField(
+                new GUIContent("Max Plugin Flatten Half Width (m)", "Maximum flattened distance on each side of an external corridor; wider requests are narrowed and reported."), flatten.floatValue);
+            blend.floatValue = EditorGUILayout.DelayedFloatField(
+                new GUIContent("Max Plugin Blend Beyond Flatten (m)", "Maximum blend distance beyond the external flattened edge."), blend.floatValue);
+            if (EditorGUI.EndChangeCheck())
+            {
+                flatten.floatValue = float.IsNaN(flatten.floatValue) || float.IsInfinity(flatten.floatValue) ? TerrainShapeGuard.DefaultMaxFlattenHalfWidthM : Mathf.Max(0.5f, flatten.floatValue);
+                blend.floatValue = float.IsNaN(blend.floatValue) || float.IsInfinity(blend.floatValue) ? TerrainShapeGuard.DefaultMaxBlendBeyondFlattenM : Mathf.Max(0f, blend.floatValue);
+                serializedObject.ApplyModifiedProperties();
+                valueChanged = true;
+            }
 
             if (!uc.autoRegenerate)
             {
@@ -1337,10 +1507,11 @@ namespace UniverseCreator.Editor.Inspectors
         private void DrawActionBar(UniverseCreatorObject uc)
         {
             EditorGUILayout.BeginHorizontal();
+            bool generating = uc.IsGenerating || (uc.Chunks?.IsGenerating ?? false);
 
             // C-12. Tint follows consequence: green builds, amber interrupts, red
             // discards. Width and height stay as they were so the bar does not reflow.
-            using (new EditorGUI.DisabledScope(uc.IsGenerating))
+            using (new EditorGUI.DisabledScope(generating))
             {
                 if (UCInspectorUI.TintedButton(IconLabel("Action_Generate", "Regenerate",
                                                          "Rebuild the terrain from the graph"),
@@ -1350,7 +1521,7 @@ namespace UniverseCreator.Editor.Inspectors
                 }
             }
 
-            using (new EditorGUI.DisabledScope(!uc.IsGenerating))
+            using (new EditorGUI.DisabledScope(!generating))
             {
                 Color previousCancel = GUI.backgroundColor;
                 GUI.backgroundColor = UCInspectorUI.ButtonAmber;
@@ -1438,16 +1609,17 @@ namespace UniverseCreator.Editor.Inspectors
         // grid into its pooled TerrainData, which is what actually puts terrain in the
         // scene. It falls back to the single-tile RegenerateAsync internally when the
         // hierarchy has no ChunkManager, so a bare root still previews.
-        private void Regenerate(UniverseCreatorObject uc, string label)
+        private static bool Regenerate(UniverseCreatorObject uc, string label, TerrainGrowthPlan? growth = null)
         {
+            if (!(growth.HasValue ? uc.RebuildChunks(null, growth) : uc.RebuildChunks())) return false;
             Debug.Log("[Universe Creator] Starting Generation: " + label);
-            if (!uc.RebuildChunks()) return;
 
             // CurrentTask is only set by the single-tile fallback. The chunked path
             // runs many tasks and reports through its own pump, so there is nothing
             // to hand the progress bar in that case.
             if (uc.CurrentTask != null)
                 AsyncProgressUI.Track(uc, uc.CurrentTask, label);
+            return true;
         }
 
         // The vegetation path (T-VEGLAW). A library edit re-dresses the terrain that
@@ -1560,6 +1732,54 @@ namespace UniverseCreator.Editor.Inspectors
                 Undo.RecordObject(ucTarget, "Change " + label);
                 value = next;
                 valueChanged = true;
+            }
+        }
+
+        private void DrawMeshSource(object entry, ref GameObject prefab, bool nativeDetail = false)
+        {
+            bool open = ReferenceEquals(meshSourceEntry, entry);
+            bool nextOpen = EditorGUILayout.Foldout(open, "Create from Mesh", true);
+            if (nextOpen != open)
+            {
+                meshSourceEntry = nextOpen ? entry : null;
+                sourceMesh = null;
+                sourceMaterials = System.Array.Empty<Material>();
+                meshSaveProblem = null;
+            }
+            if (!nextOpen) return;
+
+            using (new EditorGUI.IndentLevelScope())
+            {
+                var nextMesh = (Mesh)EditorGUILayout.ObjectField("Mesh", sourceMesh, typeof(Mesh), false);
+                if (nextMesh != sourceMesh)
+                {
+                    sourceMesh = nextMesh;
+                    sourceMaterials = nextMesh != null ? new Material[nextMesh.subMeshCount] : System.Array.Empty<Material>();
+                    meshSaveProblem = null;
+                }
+                for (int i = 0; i < sourceMaterials.Length; i++)
+                    sourceMaterials[i] = (Material)EditorGUILayout.ObjectField($"Material {i + 1}", sourceMaterials[i], typeof(Material), false);
+
+                string problem = VegetationMeshSource.Validate(sourceMesh, sourceMaterials, nativeDetail);
+                if (sourceMesh != null && problem != null) EditorGUILayout.HelpBox(problem, MessageType.Warning);
+                if (meshSaveProblem != null) EditorGUILayout.HelpBox(meshSaveProblem, MessageType.Error);
+                using (new EditorGUI.DisabledScope(problem != null))
+                {
+                    if (!GUILayout.Button("Save and Assign Prefab")) return;
+                    string path = EditorUtility.SaveFilePanelInProject("Save plant prefab", sourceMesh.name, "prefab",
+                        "Save a reusable static plant prefab with these material slots.");
+                    if (string.IsNullOrEmpty(path)) return;
+                    GameObject saved = VegetationMeshSource.Save(sourceMesh, sourceMaterials, nativeDetail, path, out meshSaveProblem);
+                    if (saved == null) return;
+
+                    Undo.RecordObject(ucTarget, "Assign plant prefab");
+                    prefab = saved;
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(ucTarget);
+                    valueChanged = true;
+                    meshSourceEntry = null;
+                    sourceMesh = null;
+                    sourceMaterials = System.Array.Empty<Material>();
+                }
             }
         }
 

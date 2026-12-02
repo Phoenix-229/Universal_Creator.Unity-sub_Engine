@@ -75,6 +75,8 @@ namespace UniverseCreator.Editor.Diagnostics
                     bool mobile = m == 1;
                     WaterQuality q = WaterQuality.For(tiers[t], mobile);
                     string where = (mobile ? "mobile " : "desktop ") + tiers[t];
+                    Check(q.screenSpaceEffects == (tiers[t] != AdaptiveQuality.QualityTier.Low),
+                          "UC-T04-08 " + where + " camera depth/refraction follows the quality ceiling without removing local bathymetry.");
 
                     // DEGRADE, NEVER DROP: no reachable tier removes a feature outright.
                     Check(q.ripple != UCWaterRippleSim.RippleTier.Off,

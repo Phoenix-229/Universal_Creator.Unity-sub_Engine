@@ -90,6 +90,8 @@ namespace UniverseCreator.Ecology
         /// suitability raised to <paramref name="sharpness"/>, times the authored weight,
         /// dispersal and biome affinity. Leaves zero for anything at or below
         /// <paramref name="suitabilityThreshold"/>. Returns how many came out admissible.
+        /// UC-T06-04: invalid sites or selection controls clear the active weights and admit nothing;
+        /// nonfinite authored/dispersal/biome weights veto that slot. Threshold is clamped to [0,1].
         /// </summary>
         public static int BuildWeights(EcoEnvelope[] envelopes,
                                        float[] authoredWeights,
@@ -110,16 +112,22 @@ namespace UniverseCreator.Ecology
             if (count > weights.Length) count = weights.Length;
             if (count < 0) count = 0;
 
+            // UC-T06-04: one validation per candidate; never reinterpret NaN as an unconstrained site.
+            bool valid = site.IsValidForHabitat() && Finite(suitabilityThreshold) && Finite(sharpness) && sharpness >= 0;
+            suitabilityThreshold = valid ? Mathf.Clamp01(suitabilityThreshold) : 1f;
+
             bool sharpen = sharpness > 0f && Mathf.Abs(sharpness - 1f) > 1e-4f;
             int admissible = 0;
 
             for (int i = 0; i < count; i++)
             {
                 weights[i] = 0f;
+                if (suitabilities != null && i < suitabilities.Length) suitabilities[i] = 0f;
+                if (!valid) continue;
 
                 // Evaluate already returns zero for a null or disabled envelope, so the
                 // enabled flag needs no second test and cannot fall out of step with it.
-                float suitability = SpeciesSuitability.Evaluate(envelopes[i], site);
+                float suitability = SpeciesSuitability.EvaluateValidSite(envelopes[i], in site);
 
                 if (suitabilities != null && i < suitabilities.Length)
                     suitabilities[i] = suitability;
@@ -144,7 +152,7 @@ namespace UniverseCreator.Ecology
                 // be: no seed has reached this point, or the biome does not contain the
                 // species. Such a prototype is admissible by climate and still must not
                 // be picked.
-                if (w <= 0f) continue;
+                if (!(w > 0f) || !Finite(w)) continue;
 
                 weights[i] = w;
                 admissible++;
@@ -160,7 +168,8 @@ namespace UniverseCreator.Ecology
         /// </summary>
         public static int SelectWeighted(float[] weights, int count, float random01)
         {
-            if (weights == null) return -1;
+            // UC-T06-04: invalid draws admit nothing; double accumulation keeps finite large weights proportional.
+            if (weights == null || !Finite(random01)) return -1;
             if (count > weights.Length) count = weights.Length;
             if (count <= 0) return -1;
 
@@ -168,13 +177,13 @@ namespace UniverseCreator.Ecology
             // candidates" rule, and it is cheap: a species list is a handful of
             // entries, so the second pass costs nothing measurable next to the
             // suitability evaluation that produced the weights.
-            float total = 0f;
+            double total = 0;
             int lastPositive = -1;
 
             for (int i = 0; i < count; i++)
             {
                 float w = weights[i];
-                if (w <= 0f) continue;
+                if (!(w > 0f) || !Finite(w)) continue;
                 total += w;
                 lastPositive = i;
             }
@@ -186,15 +195,15 @@ namespace UniverseCreator.Ecology
             if (random01 < 0f) random01 = 0f;
             else if (random01 > 0.9999999f) random01 = 0.9999999f;
 
-            float target = random01 * total;
-            float running = 0f;
+            double target = random01 * total;
+            double running = 0;
 
             // Ascending index order, so which slice of the interval a species owns is
             // fixed by its position in the list and by nothing else.
             for (int i = 0; i < count; i++)
             {
                 float w = weights[i];
-                if (w <= 0f) continue;
+                if (!(w > 0f) || !Finite(w)) continue;
 
                 running += w;
                 if (target < running) return i;
@@ -219,7 +228,7 @@ namespace UniverseCreator.Ecology
 
             for (int i = 0; i < count; i++)
             {
-                if (weights[i] <= 0f) continue;
+                if (!(weights[i] > 0f) || !Finite(weights[i])) continue; // UC-T06-04: direct callers cannot select poisoned weights.
                 if (best < 0 || Precedes(weights[i], i, weights[best], best)) best = i;
             }
 
@@ -252,7 +261,7 @@ namespace UniverseCreator.Ecology
                 for (int i = 0; i < count; i++)
                 {
                     float w = weights[i];
-                    if (w <= 0f) continue;
+                    if (!(w > 0f) || !Finite(w)) continue;
 
                     // Must sit strictly below the previous winner in the ordering, or
                     // the same entry would be selected on every pass.
@@ -271,7 +280,7 @@ namespace UniverseCreator.Ecology
             for (int i = 0; i < count; i++)
             {
                 float w = weights[i];
-                if (w <= 0f) continue;
+                if (!(w > 0f) || !Finite(w)) { weights[i] = 0f; continue; } // UC-T06-04: retain only finite ranked weights.
                 if (i == cutoffI) continue;
                 if (Precedes(w, i, cutoffW, cutoffI)) continue;
                 weights[i] = 0f;
@@ -295,7 +304,9 @@ namespace UniverseCreator.Ecology
         private static float Factor(float[] values, int index)
         {
             if (values == null || index >= values.Length) return 1f;
-            return Mathf.Max(0f, values[index]);
+            return Finite(values[index]) ? Mathf.Max(0f, values[index]) : 0f; // UC-T06-04: invalid authored factors veto placement.
         }
+
+        private static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
     }
 }

@@ -95,6 +95,19 @@ namespace UniverseCreator.Editor.Diagnostics
 
         // ---------------------------------------------------------------- scan --
 
+        /// <summary>UC-T06-13: reads one borrowed prototype through the existing LOD, renderer and collider checks.</summary>
+        /// <param name="root">Selected prototype, including inactive children; null returns an empty report.</param>
+        /// <returns>Detached structural findings using the actual asset path or scene-object name; no asset is modified.</returns>
+        internal static List<Finding> InspectPrototype(GameObject root)
+        {
+            var found = new List<Finding>();
+            if (root == null) return found;
+            string path = AssetDatabase.GetAssetPath(root);
+            if (string.IsNullOrEmpty(path)) path = "Scene prototype: " + root.name;
+            InspectLodGroups(root, path, found); InspectRenderers(root, path, found); InspectColliders(root, path, found);
+            return found;
+        }
+
         /// <summary>
         /// Reads every prefab under Content. Returns one entry per problem, and
         /// sets scanned to the number of prefabs actually opened.

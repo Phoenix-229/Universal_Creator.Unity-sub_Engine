@@ -25,6 +25,7 @@ using UnityEngine;
 using UnityEditor;
 using UniverseCreator.Nodes;
 using UniverseCreator.TerrainSystem;
+using UniverseCreator.Editor.Utilities; // UC-T04-05B: share the existing placement/edit owner.
 
 namespace UniverseCreator.Editor.Inspectors
 {
@@ -88,6 +89,9 @@ namespace UniverseCreator.Editor.Inspectors
             // for one repaint, which reads as the dropdown not having worked.
             serializedObject.ApplyModifiedProperties();
             serializedObject.Update();
+
+            if (body.shape == UCWaterBody.ShapeMode.RiverSpline)
+                DrawRiverAuthoring(body);
 
             levelFoldout = Group(levelFoldout, "Level Body", UCInspectorUI.HeaderBlue);
             if (levelFoldout) DrawLevel(body);
@@ -290,6 +294,9 @@ namespace UniverseCreator.Editor.Inspectors
                     // Basin shape is a lake and pool idea.
                     EditorGUILayout.Space(2);
                     EditorGUILayout.LabelField("Basin shape", EditorStyles.miniBoldLabel);
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty("lakeFormation")); // UC-T08-15: saved manual choice uses existing Undo/rebuild handling.
+                    if (serializedObject.FindProperty("lakeFormation").enumValueIndex != 0)
+                        EditorGUILayout.PropertyField(serializedObject.FindProperty("lakeSedimentation"));
                     EditorGUILayout.PropertyField(serializedObject.FindProperty("basinIrregularity"));
                     EditorGUILayout.PropertyField(serializedObject.FindProperty("basinFeatureMetres"));
                 }
@@ -401,16 +408,16 @@ namespace UniverseCreator.Editor.Inspectors
 
             EditorGUILayout.HelpBox(message, type);
 
-            // The connection tick the author asked to SEE: a read-only confirmation that
-            // this body is node-joined to another (ocean outlet -> river, river -> lake,
-            // two courses merged). It reads the real join reference, so a tick here means
-            // the plumbing is genuinely wired, not that we hope it is.
+            // UC-T04-06: distinguish a saved candidate from accepted connecting geometry.
+            var junctions = body.GetWaterJunctionRecords();
+            bool accepted = junctions.Length > 0 && System.Array.TrueForAll(junctions, record => record.GeometryAccepted);
             using (new EditorGUI.DisabledScope(true))
                 EditorGUILayout.ToggleLeft(
-                    body.IsConnected
-                        ? "Connected to another body:  " + body.ConnectionSummary
-                        : "Not connected to another body",
-                    body.IsConnected);
+                    accepted ? "Connected: " + body.ConnectionSummary
+                        : body.IsConnected ? "Connection pending: " + body.ConnectionSummary : "No water connection",
+                    accepted);
+            if (body.RiverSurfaceDiagnostic.Length > 0) EditorGUILayout.HelpBox(body.RiverSurfaceDiagnostic, MessageType.Warning);
+            if (body.WaterJunctionDiagnostic.Length > 0) EditorGUILayout.HelpBox(body.WaterJunctionDiagnostic, MessageType.Warning);
         }
 
 
@@ -652,6 +659,7 @@ namespace UniverseCreator.Editor.Inspectors
         private static void Rebuild(UCWaterBody body)
         {
             if (body == null) return;
+            if (body.shape == UCWaterBody.ShapeMode.RiverSpline) { UCRiverPlacementTool.RebuildAfterEdit(body); return; } // UC-T04-05B: share edit/Undo bookkeeping.
             try
             {
                 body.Rebuild();
@@ -685,6 +693,16 @@ namespace UniverseCreator.Editor.Inspectors
         {
             UCWaterBody body = target as UCWaterBody;
             if (body == null) return;
+
+            // River Spline bodies edit as child UCRiverNode GameObjects (each has its
+            // own move handle and inspector). Here we draw the course that connects
+            // them and let CTRL+Click on the terrain append a new node at the cursor.
+            if (body.shape == UCWaterBody.ShapeMode.RiverSpline)
+            {
+                // Placement (CTRL+Click append, SHIFT+Click insert) now lives in UCRiverPlacementTool so it
+                // keeps working when a node, not the body, is selected. The course is drawn there too.
+                return;
+            }
 
             Polyline line = null;
             Color tint = Color.white;
@@ -740,6 +758,126 @@ namespace UniverseCreator.Editor.Inspectors
 
             point = Vector3.zero;
             return false;
+        }
+
+        // =====================================================================
+        //  RIVER COURSE (child UCRiverNode GameObjects)
+        // =====================================================================
+
+        private static readonly Color RiverCourse = new Color(0.30f, 0.80f, 1f, 1f);
+
+        /// <summary>Draws the line connecting the river's child nodes and a post at each.</summary>
+        private static void DrawRiverCourse(UCWaterBody body)
+        {
+            if (Event.current.type != EventType.Repaint) return;
+
+            UCRiverNode[] nodes = body.GetComponentsInChildren<UCRiverNode>(true);
+            if (nodes.Length == 0) return;
+
+            Handles.color = RiverCourse;
+            for (int i = 0; i < nodes.Length - 1; i++)
+            {
+                if (nodes[i] == null || nodes[i + 1] == null) continue;
+                Handles.DrawLine(nodes[i].transform.position, nodes[i + 1].transform.position, 3f);
+            }
+
+            for (int i = 0; i < nodes.Length; i++)
+            {
+                if (nodes[i] == null) continue;
+                Vector3 p = nodes[i].transform.position;
+                float cap = HandleUtility.GetHandleSize(p) * 0.08f;
+                Handles.SphereHandleCap(0, p, Quaternion.identity, cap, EventType.Repaint);
+            }
+        }
+
+        /// <summary>
+        /// The in-inspector river authoring panel: a short how-to and an Add Node
+        /// button for anyone who does not know the CTRL+Click shortcut. The button
+        /// places the new node one step past the end of the course (or at the body
+        /// origin for the first node), snapped to the ground.
+        /// </summary>
+        private void DrawRiverAuthoring(UCWaterBody body)
+        {
+            EditorGUILayout.HelpBox(
+                "River course: each node is a child GameObject with its own inspector. " +
+                "CTRL+Click the terrain to add a node at the end, SHIFT+Click the river to insert " +
+                "one in between. Select a node to edit its " +
+                "width/depth/flow or drag it, and delete the child to remove it. " +
+                "Nodes are editor-only; the built river reads the baked course.",
+                MessageType.Info);
+
+            UCRiverPlacementTool.Watch(body); // UC-T04-05B: deletion/reorder/Undo use the same owned-node list.
+            int count = body.OwnedRiverNodes().Length;
+            if (count < 2) EditorGUILayout.HelpBox(count == 0 ? "Place the first point to set the source."
+                : "Source placed. Add a second point to build the first segment.", MessageType.Info);
+            if (GUILayout.Button(count == 0 ? "Add First River Node" : "Add River Node At End"))
+                AppendRiverNodeAtEnd(body);
+
+            EditorGUILayout.Space(2);
+            EditorGUILayout.LabelField("Natural River", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("ruggedness"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("meander"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("naturalSeed"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("maxBankRaiseMetres"));
+            serializedObject.ApplyModifiedProperties(); // UC-T04-01: preserve current field edits before changing the owner through Undo.
+            bool modeChanged = UCRiverTerrainModeGUI.Draw(body);
+            serializedObject.Update();
+            if (modeChanged && body.buildTrigger == UCWaterBody.BuildTrigger.Automatic) pendingRebuild = true;
+            // UC-T04-05B: the legacy snap distance is retained in serialization but placement never relocates clicks.
+
+            if (GUILayout.Button(new GUIContent("Re-fit To Terrain",
+                    "Re-solve the river bed from the terrain as it is now. Use after the terrain was regenerated " +
+                    "into a different shape; otherwise the river keeps the bed it already solved.")))
+            {
+                UCWaterBody rb = (UCWaterBody)target;
+                Undo.RecordObject(rb, "Re-fit river to terrain");
+                rb.ResolveBedFromTerrain();
+                EditorUtility.SetDirty(rb);
+            }
+
+            EditorGUILayout.Space(2);
+            // UC-T04-06: parent controls describe receiver ownership and metric transitions.
+            EditorGUILayout.LabelField("River Connections", EditorStyles.boldLabel);
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("joinsRiver"), new GUIContent("Receiving River (Optional)"));
+            EditorGUILayout.PropertyField(serializedObject.FindProperty("confluenceBlendMetres"), new GUIContent("Transition Length (m)"));
+            EditorGUILayout.HelpBox("Connections use accepted water geometry in this world, including bodies under different groups. " +
+                "The receiver owns overlapping water; shared edges follow its level. Authored nodes retain their positions. " +
+                "An unfed excavating source introduces a shallow channel before reaching the authored profile.", MessageType.Info);
+        }
+
+        /// <summary>Appends a node one step beyond the course end, snapped to ground.</summary>
+        private static void AppendRiverNodeAtEnd(UCWaterBody body)
+        {
+            UCRiverNode[] nodes = body.OwnedRiverNodes(); // UC-T04-05B: nested rivers cannot extend this course.
+
+            Vector3 pos;
+            if (nodes.Length == 0)
+            {
+                pos = body.transform.position;
+            }
+            else if (nodes.Length == 1)
+            {
+                pos = nodes[0].transform.position + Vector3.forward * 50f;
+            }
+            else
+            {
+                // Continue the heading of the last segment so the course grows forward
+                // instead of doubling back on itself.
+                Vector3 last = nodes[nodes.Length - 1].transform.position;
+                Vector3 prev = nodes[nodes.Length - 2].transform.position;
+                Vector3 dir = (last - prev);
+                dir.y = 0f;
+                dir = dir.sqrMagnitude > 1e-4f ? dir.normalized : Vector3.forward;
+                pos = last + dir * 50f;
+            }
+
+            // UC-T04-05B: the explicit Add button suggests a heading, then requires this world's actual ground.
+            if (!UCRiverPlacementTool.RaycastGround(body, new Ray(pos + Vector3.up * 10000f, Vector3.down), out Vector3 ground))
+            {
+                Debug.LogWarning("Universe Creator: no owned ground at the suggested river point. Place a point on terrain in this world.", body);
+                return;
+            }
+            UCRiverPlacementTool.AppendNode(body, ground);
         }
 
         /// <summary>

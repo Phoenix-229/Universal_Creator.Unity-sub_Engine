@@ -720,6 +720,7 @@ namespace UniverseCreator.Editor.Diagnostics
             TestWeatherPrecipRate();
             TestWeatherState();
             TestWeatherMachine();
+            TestWeatherLiveWireIntoManager();
             TestWeatherStorm();
             TestWeatherAirMass();
             TestWeatherPrecipEmitter();
@@ -2806,6 +2807,100 @@ namespace UniverseCreator.Editor.Diagnostics
                        "Machine: a repeated step reproduces every field");
             Check(again.frontKind == first.frontKind && again.cloudType == first.cloudType,
                   "Machine: a repeated step reproduces the categorical fields");
+        }
+
+        // ---------------------------------------------------------------------
+        //  WEATHER-WIRE1  -  the live-weather wire INTO UCWeatherSystemManager
+        //
+        //  Proves the opt-in wire added in UCWeatherSystemManager.Weather.cs, on the
+        //  real component, not just the WeatherMachine in isolation:
+        //    * OFF (default): ResolveWeather() returns the authored sky bit-for-bit,
+        //      unchanged by time - the zero-regression bar.
+        //    * ON: the authored air is eased on the world clock through the one owned
+        //      machine - a change the author makes crosses the dwell once (no flicker)
+        //      and the visible field eases across the transition window (no snap).
+        //    * The classifier's thermodynamics (dew point, wet-bulb) are the pure
+        //      closed-form terms of the authored temperature/humidity - no per-cell
+        //      field is invented, and precipitation stays the honest zero (the live
+        //      precip feed belongs to the deferred per-cell sim, not this wire).
+        // ---------------------------------------------------------------------
+        private static void TestWeatherLiveWireIntoManager()
+        {
+            // Cloud covers safely either side of the overcast threshold, derived from
+            // the constant so a retune of it does not break the test.
+            float thr = AtmoConstants.OvercastCloudCover01;
+            float lowCover = thr * 0.4f;                 // Clear
+            float highCover = Mathf.Min(1f, thr + (1f - thr) * 0.8f); // Overcast
+            const float Temp = 14f;
+            const float RH = 0.6f;
+
+            GameObject go = new GameObject("UC SelfTest Weather Wire");
+            try
+            {
+                UCWeatherSystemManager w = go.AddComponent<UCWeatherSystemManager>();
+                w.temperatureCelsius = Temp;
+                w.humidity = RH;
+
+                // --- OFF (default): authored sky, bit-for-bit, time-invariant. ---
+                w.enableLiveWeatherSim = false;
+                w.cloudCoverage = highCover;
+                WeatherState off = w.ResolveWeather();
+                CheckClose(off.cloudCover, highCover,
+                           "Weather wire: OFF returns the authored cloud cover unchanged");
+                CheckClose(off.temperature, Temp,
+                           "Weather wire: OFF returns the authored temperature unchanged");
+                // Ticking while off must not arm the machine or change the result.
+                w.TickLiveWeather(10f);
+                w.TickLiveWeather(1000f);
+                WeatherState offLater = w.ResolveWeather();
+                CheckClose(offLater.cloudCover, highCover,
+                           "Weather wire: OFF is time-invariant - ticking changes nothing");
+
+                // --- ON: seed Clear, then raise cloud and watch it ease, not snap. ---
+                w.enableLiveWeatherSim = true;
+                w.cloudCoverage = lowCover;
+                w.TickLiveWeather(0f);                 // seed
+                WeatherState seeded = w.ResolveWeather();
+                CheckClose(seeded.cloudCover, lowCover,
+                           "Weather wire: the live sim seeds from the current authored sky");
+                // The thermodynamics the classifier reads are the pure authored terms.
+                CheckClose(seeded.dewPointC, AtmoMath.DewPointC(Temp, RH),
+                           "Weather wire: dew point is the closed-form authored term, not invented");
+                CheckClose(seeded.wetBulbC, AtmoMath.WetBulbC(Temp, RH),
+                           "Weather wire: wet-bulb is the closed-form authored term, not invented");
+                Check(seeded.precipitationMmPerHour == 0f,
+                      "Weather wire: precipitation stays the honest zero (no fabricated storm)");
+
+                // Author raises the cloud deck. Half-way through the 20 s transition
+                // window (well before the 30 s dwell elapses) the visible cover eases
+                // between the two skies and the state has NOT flipped yet - the
+                // no-flicker guarantee.
+                w.cloudCoverage = highCover;
+                w.TickLiveWeather(10f);
+                WeatherState mid = w.ResolveWeather();
+                Check(mid.cloudCover > lowCover + 1e-4f && mid.cloudCover < highCover - 1e-4f,
+                      "Weather wire: cloud eases between the two skies (no snap)");
+
+                // Past the dwell the state commits to Overcast. The commit restarts the
+                // transition from that instant, so the eased cover arrives over the NEXT
+                // window - tick once to commit, once more past that window to settle.
+                w.TickLiveWeather(100000f);   // dwell elapsed -> commit, transition restarts
+                w.TickLiveWeather(100030f);   // 30 s later, past the 20 s window -> arrived
+                WeatherState settled = w.ResolveWeather();
+                CheckClose(settled.cloudCover, highCover,
+                           "Weather wire: past the dwell the eased sky reaches the authored cover");
+
+                // Toggling the sim off hands back the authored sky again at once.
+                w.enableLiveWeatherSim = false;
+                w.TickLiveWeather(100031f);
+                WeatherState backToAuthored = w.ResolveWeather();
+                CheckClose(backToAuthored.cloudCover, highCover,
+                           "Weather wire: toggling OFF restores the authored sky immediately");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
         }
 
         private static void TestWeatherStorm()

@@ -64,6 +64,12 @@ namespace UniverseCreator.TerrainSystem
                  "term on anything floating.")]
         public Vector2 flow;
 
+        /// <summary>UC-T04-09: downstream ambient-pattern advection multiplier, 0 for still water and 1 for rivers.</summary>
+        public float flowAdvection;
+
+        /// <summary>UC-T04-09: enable the renderer's bounded horizontal ambient displacement; false preserves legacy standalone queries.</summary>
+        public bool horizontalDisplacement;
+
         public static WaterSurfaceParams Default(float level)
         {
             WaterSurfaceParams p = new WaterSurfaceParams();
@@ -116,16 +122,17 @@ namespace UniverseCreator.TerrainSystem
         /// other, or physics and rendering disagree about where the water is.
         ///
         /// The wrapper's other terms are left out on purpose and must stay out:
-        /// interactive ripples, wind chop AND the river flow-advection are centimetres
-        /// over a wavelength shorter than a hull is wide, or slide the same swell along
-        /// the current by less than a hull-length a second, so a floating body
-        /// integrates them away to nothing, and mirroring them would cost a per-frame
-        /// CPU evaluation to move an object by less than its own draught. All three
-        /// reasons are recorded beside those terms in the shader.
+        /// UC-T04-09: river advection now shares the material's accepted local flow.
+        /// Interactive ripple and wind micro-height remain GPU-only, capped at 5 cm
+        /// before the shared local-depth clamp; normals retain finer visual detail.
+        /// Accepted-mesh queries interpolate displaced triangle vertices instead of
+        /// evaluating this analytic function at an already displaced sample position.
         /// </summary>
         public static float WaveOffset(Vector2 worldXZ, float time, in WaterSurfaceParams p, float weight = 1f)
         {
             if (p.waveHeight <= 0.0001f) return 0f;
+
+            worldXZ -= p.flow * (time * p.flowAdvection); // UC-T04-09: mirror the river shader's current advection.
 
             float k = 6.28318530718f / Mathf.Max(0.5f, p.waveLength);
 
@@ -143,6 +150,32 @@ namespace UniverseCreator.TerrainSystem
 
             float storm = p.stormAmp > 0f ? p.stormAmp : 1f;
             return h * p.waveHeight * storm * weight;
+        }
+
+        /// <summary>UC-T04-09: horizontal ambient displacement in metres, using the same phases and conservative spectral derivative bound as the shader.</summary>
+        /// <param name="worldXZ">Undisplaced world XZ in metres.</param>
+        /// <param name="time">Finite simulation time in seconds.</param>
+        /// <param name="p">Accepted material parameters; horizontalDisplacement selects the legacy zero-offset fallback.</param>
+        /// <param name="weight">Shore/junction attenuation in 0…1.</param>
+        /// <returns>XZ offset; zero for disabled waves. The derivative bound applies to constant weight and flow, not arbitrary shore gradients.</returns>
+        public static Vector2 HorizontalOffset(Vector2 worldXZ, float time, in WaterSurfaceParams p, float weight = 1f)
+        {
+            if (!p.horizontalDisplacement || p.waveHeight <= 0.0001f) return Vector2.zero;
+            worldXZ -= p.flow * (time * p.flowAdvection);
+            float k = 6.28318530718f / Mathf.Max(0.5f, p.waveLength);
+            Vector2 a = new Vector2(0.86f, 0.51f), b = new Vector2(-0.39f, 0.92f);
+            Vector2 c = new Vector2(0.62f, -0.78f), d = new Vector2(-0.81f, -0.34f);
+            float o0 = Mathf.Clamp01(p.octaves), o1 = Mathf.Clamp01(p.octaves - 1);
+            float o2 = Mathf.Clamp01(p.octaves - 2), o3 = Mathf.Clamp01(p.octaves - 3);
+            Vector2 g = a * (Mathf.Cos(Vector2.Dot(worldXZ, a) * k + time * p.waveSpeed) * 0.55f * o0)
+                + b * (Mathf.Cos(Vector2.Dot(worldXZ, b) * k * 1.71f + time * p.waveSpeed * 1.43f) * 0.30f * o1)
+                + c * (Mathf.Cos(Vector2.Dot(worldXZ, c) * k * 2.63f + time * p.waveSpeed * 0.79f) * 0.15f * o2)
+                + d * (Mathf.Cos(Vector2.Dot(worldXZ, d) * k * 3.55f + time * p.waveSpeed * 1.17f) * 0.07f * o3);
+            float spectral = 0.55f * o0 * a.sqrMagnitude + 0.30f * 1.71f * o1 * b.sqrMagnitude
+                + 0.15f * 2.63f * o2 * c.sqrMagnitude + 0.07f * 3.55f * o3 * d.sqrMagnitude;
+            float storm = p.stormAmp > 0 ? p.stormAmp : 1;
+            float amplitude = Mathf.Min(p.waveHeight * storm * 0.5f, 0.35f / Mathf.Max(0.0001f, k * spectral));
+            return -g * (amplitude * weight * weight);
         }
 
         /// <summary>Absolute world height of the surface at a point.</summary>

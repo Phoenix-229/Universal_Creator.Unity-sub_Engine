@@ -105,6 +105,29 @@ namespace UniverseCreator.TerrainSystem.Lighting
             return windMPerS * elapsedSeconds / LightingConstants.CloudAdvectionMetresPerUv;
         }
 
+        /// <summary>UC-T08-08: worker-safe repeating field phase from the shared double-precision world instant, without a float timer.</summary>
+        /// <param name="windMPerS">Finite XZ wind in metres/second.</param>
+        /// <param name="elapsedSeconds">Finite absolute simulated seconds since model year 1; nonnegative.</param>
+        /// <returns>UV phase in [0,1) per axis; whole tile translations are equivalent in the repeat-wrapped noise.</returns>
+        /// <exception cref="System.ArgumentOutOfRangeException">Time or wind is nonfinite, or time is negative.</exception>
+        public static Vector2 AdvectionUv(Vector2 windMPerS, double elapsedSeconds)
+        {
+            if (!ClimateBaselineProduct.Finite(windMPerS.x) || !ClimateBaselineProduct.Finite(windMPerS.y) ||
+                double.IsNaN(elapsedSeconds) || double.IsInfinity(elapsedSeconds) || elapsedSeconds < 0)
+                throw new System.ArgumentOutOfRangeException(nameof(elapsedSeconds));
+            return new Vector2(RepeatPhase(windMPerS.x, elapsedSeconds), RepeatPhase(windMPerS.y, elapsedSeconds));
+        }
+
+        private static float RepeatPhase(float speed, double seconds)
+        {
+            if (speed == 0) return 0;
+            double period = LightingConstants.CloudAdvectionMetresPerUv / System.Math.Abs((double)speed);
+            double phase = (seconds % period) / period;
+            if (speed < 0) phase = -phase;
+            // A double just below one can round to float one; preserve the repeat interval at large instants.
+            return Mathf.Min((float)(phase - System.Math.Floor(phase)), 0.99999994f);
+        }
+
         /// <summary>
         /// The field UV a world point samples at a given moment: the spatial UV plus the
         /// drift the wind has carried by that moment. The moment is passed as the absolute

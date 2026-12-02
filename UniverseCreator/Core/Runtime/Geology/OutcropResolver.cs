@@ -74,7 +74,7 @@ namespace UniverseCreator.Geology
         public static LithoSample Resolve(LithologyProfile profile, float x, float z,
                                           float surfaceY, int seed, float contactBlendM)
         {
-            if (profile == null || profile.UnitCount == 0) return LithoSample.None;
+            if (ReferenceEquals(profile, null) || profile.UnitCount == 0) return LithoSample.None; // UC-T01-06: copied input lifetime is owned by the tile.
 
             GeologicStructure s = profile.structure;
             int n = profile.UnitCount;

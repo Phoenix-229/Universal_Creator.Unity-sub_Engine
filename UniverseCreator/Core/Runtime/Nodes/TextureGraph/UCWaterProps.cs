@@ -40,6 +40,8 @@ namespace UniverseCreator.Nodes
         public const string FlowSpeed = "_FlowSpeed";
         public const string SecondaryScale = "_SecondaryScale";
         public const string Refraction = "_Refraction";
+        /// <summary>UC-T04-08: permits optional camera depth/refraction when both the tier and camera support it.</summary>
+        public const string ScreenSpaceEffects = "_WaterScreenSpaceEffects";
         public const string UseVertexFlow = "_UseVertexFlow";
         public const string FlowStrength = "_FlowStrength";
 

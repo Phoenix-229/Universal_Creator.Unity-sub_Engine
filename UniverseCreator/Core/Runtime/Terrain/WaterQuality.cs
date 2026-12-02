@@ -51,6 +51,9 @@ namespace UniverseCreator.TerrainSystem
         /// carries the look). Never scales anything the author did not already enable.</summary>
         public float underwaterEffectScale;
 
+        /// <summary>UC-T04-08: permits camera depth/refraction sampling; Low tiers use accepted bathymetry and ordinary transparency.</summary>
+        public bool screenSpaceEffects;
+
         private static WaterQuality Make(
             UCWaterRippleSim.RippleTier ripple, float waveOctaveCeiling, float underwaterEffectScale)
         {
@@ -58,6 +61,7 @@ namespace UniverseCreator.TerrainSystem
             q.ripple = ripple;
             q.waveOctaveCeiling = waveOctaveCeiling;
             q.underwaterEffectScale = underwaterEffectScale;
+            q.screenSpaceEffects = ripple != UCWaterRippleSim.RippleTier.Low && ripple != UCWaterRippleSim.RippleTier.Off; // UC-T04-08: camera copies are optional visual detail.
             return q;
         }
 

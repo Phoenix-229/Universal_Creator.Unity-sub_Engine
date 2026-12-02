@@ -35,6 +35,8 @@ namespace UniverseCreator.TerrainSystem
         /// Main thread only, and that is the whole reason this method exists as a
         /// separate step: ResolveSettings reads the lighting and weather managers
         /// live, so it cannot be called from the worker that will consume the result.
+        /// Each bake refreshes the resolve cache so scripted manager edits are
+        /// captured even when Unity has not called OnValidate.
         ///
         /// Null is the ordinary answer, not a failure - useEcology ships off, and a
         /// world that has not switched it on gets exactly the placement Modules 1
@@ -45,14 +47,13 @@ namespace UniverseCreator.TerrainSystem
         {
             if (world == null) return null;
 
-            // The mirror of how the vegetation manager finds the lighting manager,
-            // inactive children included, so the lookup behaves the same in both
-            // directions. Whether ecology runs is useEcology's decision alone.
-            UCVegetationSystemManager veg =
-                world.GetComponentInChildren<UCVegetationSystemManager>(true);
+            // UC-T01-06/07: a nested world's manager cannot supply this bake's inputs.
+            UCVegetationSystemManager veg = UCVegetationSystemManager.ForWorld(world.transform);
 
             if (veg == null || !veg.useEcology) return null;
 
+            // UC-T01-06/07: refresh once per bake; per-cell callers still reuse the resolved settings.
+            veg.MarkSettingsDirty();
             return Build(world.scatterLibrary, veg.ResolveSettings());
         }
 
@@ -117,7 +118,9 @@ namespace UniverseCreator.TerrainSystem
 
                 Ecology.EcoEnvelope eco = readEco(def);
 
-                table.envelopes[i] = eco;
+                // UC-T01-06/07: envelope arrays were copied but their mutable entries still belonged to the library.
+                table.envelopes[i] = eco != null
+                    ? JsonUtility.FromJson<Ecology.EcoEnvelope>(JsonUtility.ToJson(eco)) : null;
                 table.weights[i] = Mathf.Max(0f, readWeight(def)) *
                                    (eco != null ? Mathf.Max(0f, eco.weight) : 1f);
             }

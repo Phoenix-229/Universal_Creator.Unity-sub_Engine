@@ -27,6 +27,8 @@
 
 using UnityEngine;
 using UniverseCreator.Nodes;
+using UniverseCreator.Nodes.Combiners;
+using UniverseCreator.Nodes.Modifiers;
 using UniverseCreator.Nodes.Texturing;
 
 namespace UniverseCreator.Editor.Utilities
@@ -46,16 +48,19 @@ namespace UniverseCreator.Editor.Utilities
             BasicSurface = 1,
 
             /// <summary>Basic Surface plus the six feature nodes most terrains want.</summary>
-            FullPbrSurface = 2
+            FullPbrSurface = 2,
+
+            /// <summary>Grass, forest floor, rock and sand from accepted terrain, biome and ocean coverage.</summary>
+            AcceptedCoastalSurface = 3
         }
 
         /// <summary>Display names, index-aligned with Template.</summary>
         public static readonly string[] DisplayNames =
-        { "Empty Texture Graph", "Basic Surface", "Full PBR Surface" };
+        { "Empty Texture Graph", "Basic Surface", "Full PBR Surface", "Accepted Coastal Surface" };
 
         /// <summary>Suggested asset file names, index-aligned with Template.</summary>
         public static readonly string[] FileNames =
-        { "New Texture Graph", "Basic Surface", "Full PBR Surface" };
+        { "New Texture Graph", "Basic Surface", "Full PBR Surface", "Accepted Coastal Surface" };
 
         /// <summary>Builds the requested preset as an unsaved in-memory asset.</summary>
         public static Graph Create(Template template)
@@ -64,6 +69,7 @@ namespace UniverseCreator.Editor.Utilities
             {
                 case Template.BasicSurface:   return CreateBasicSurface();
                 case Template.FullPbrSurface: return CreateFullPbrSurface();
+                case Template.AcceptedCoastalSurface: return CreateAcceptedCoastalSurface();
                 default:                      return CreateEmpty();
             }
         }
@@ -100,6 +106,7 @@ namespace UniverseCreator.Editor.Utilities
         {
             Graph graph = ScriptableObject.CreateInstance<Graph>();
             graph.name = "New Texture Graph";
+            graph.SetDomain(UCGraphDomain.TextureMaterialShader); // UC-T05-01: creation, including an unfinished preset, owns its domain.
 
             ShaderOutputNode output = new ShaderOutputNode();
             output.editorPosition = new Vector2(560f, 220f);
@@ -134,6 +141,7 @@ namespace UniverseCreator.Editor.Utilities
         {
             Graph graph = ScriptableObject.CreateInstance<Graph>();
             graph.name = "Basic Surface";
+            graph.SetDomain(UCGraphDomain.TextureMaterialShader); // UC-T05-01: Full PBR also derives from this stamped preset.
 
             TextureSplatNode splat = new TextureSplatNode();
             splat.editorPosition = new Vector2(560f, 200f);
@@ -163,6 +171,65 @@ namespace UniverseCreator.Editor.Utilities
             graph.AddConnection(new Connection(splat.id, 0, blend.id, 1));
             graph.AddConnection(new Connection(blend.id, 0, output.id, 0));
 
+            return graph;
+        }
+
+        /// <summary>
+        /// Creates an unsaved coastal preset for a bound world with accepted ground, water and biome
+        /// coverage. Surface Suitability reports missing accepted inputs when the graph runs.
+        /// </summary>
+        public static Graph CreateAcceptedCoastalSurface()
+        {
+            Graph graph = CreateEmpty();
+            graph.name = "Accepted Coastal Surface";
+            var output = (ShaderOutputNode)graph.nodes[0];
+            output.editorPosition = new Vector2(1500f, 260f);
+            var splat = new TextureSplatNode { editorPosition = new Vector2(980f, 260f) };
+            var blend = new TerrainBlendFinalNode { editorPosition = new Vector2(1240f, 260f) };
+            var input = new WorldGraphInputNode
+            {
+                selectedBiome = UniverseCreator.Nodes.Biome.BiomeType.TemperateForest,
+                selectedWaterKind = WaterBodyKind.Ocean,
+                editorPosition = new Vector2(80f, 1040f)
+            };
+            var forest = new SurfaceSuitabilityNode
+            {
+                requireBiome = true, slopeDegrees = new Vector2(0, 38),
+                editorPosition = new Vector2(350f, 870f)
+            };
+            var rock = new SurfaceSuitabilityNode
+            {
+                slopeDegrees = new Vector2(38, 90),
+                editorPosition = new Vector2(350f, 1100f)
+            };
+            var sand = new SurfaceSuitabilityNode
+            {
+                // UC-T39.6a: keep a full sand strip around the waterline before inland blending.
+                habitat = SurfaceHabitat.Shore, shoreDistanceMetres = new Vector2(-2, 3.5f),
+                shoreBandMetres = 1.5f, slopeDegrees = new Vector2(0, 20),
+                editorPosition = new Vector2(350f, 1330f)
+            };
+            // UC-T39.6a: leave continuous grass coverage where the explicit local layers recede.
+            var localCoverage = new CombineNode { op = MergeOp.Max, editorPosition = new Vector2(610f, 840f) };
+            var grass = new InvertNode { editorPosition = new Vector2(845f, 810f) };
+            graph.nodes.AddRange(new Generator[] { splat, blend, input, forest, rock, sand, localCoverage, grass });
+
+            AddLayer(graph, splat, 0, "Grass", new Color(0.32f, 0.44f, 0.20f), 8f, 0.30f, 40f);
+            AddLayer(graph, splat, 1, "Forest Floor", new Color(0.32f, 0.26f, 0.17f), 6f, 0.22f, 230f);
+            AddLayer(graph, splat, 2, "Rock", new Color(0.46f, 0.45f, 0.43f), 4f, 0.38f, 420f);
+            AddLayer(graph, splat, 3, "Sand", new Color(0.72f, 0.65f, 0.48f), 12f, 0.26f, 610f);
+            graph.AddConnection(new Connection(input.id, 10, forest.id, 0));
+            graph.AddConnection(new Connection(input.id, 17, sand.id, 4));
+            graph.AddConnection(new Connection(localCoverage.id, 0, grass.id, 0));
+            graph.AddConnection(new Connection(grass.id, 0, splat.id, 4));
+            var localProfiles = new[] { forest, rock, sand };
+            for (int i = 0; i < localProfiles.Length; i++)
+            {
+                graph.AddConnection(new Connection(localProfiles[i].id, 0, localCoverage.id, 0));
+                graph.AddConnection(new Connection(localProfiles[i].id, 0, splat.id, 5 + i));
+            }
+            graph.AddConnection(new Connection(splat.id, 0, blend.id, 1));
+            graph.AddConnection(new Connection(blend.id, 0, output.id, 0));
             return graph;
         }
 

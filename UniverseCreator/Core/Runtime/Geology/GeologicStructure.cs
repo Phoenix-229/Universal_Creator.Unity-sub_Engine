@@ -150,7 +150,7 @@ namespace UniverseCreator.Geology
         /// </summary>
         public float BedTopElevationM(LithologyProfile profile, int unitIndex, float x, float z, int seed)
         {
-            if (profile == null) return datumElevationM;
+            if (ReferenceEquals(profile, null)) return datumElevationM; // UC-T01-06: snapshot lease owns the copied column.
 
             float sumAbove = 0f;
             int count = profile.UnitCount;

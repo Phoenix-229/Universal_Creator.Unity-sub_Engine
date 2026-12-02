@@ -26,6 +26,40 @@ using UnityEngine;
 
 namespace UniverseCreator.Weather
 {
+    /// <summary>UC-T08-05: immutable environment at declared world metres/time and accepted climate/environment revisions.</summary>
+    /// <remarks>This value contains no live object handles; each world's existing weather manager publishes its own samples.</remarks>
+    public readonly struct EnvironmentSampleProduct
+    {
+        /// <summary>Runtime world identity; a loose weather manager has its own independent identity.</summary>
+        public readonly System.Guid WorldId;
+        /// <summary>Sampled world position in metres.</summary>
+        public readonly Vector3 PositionMetres;
+        /// <summary>Shared world instant in simulated seconds since model year 1.</summary>
+        public readonly double WorldInstantSeconds;
+        /// <summary>Accepted early-climate revision, or zero when none exists.</summary>
+        public readonly long ClimateRevision;
+        /// <summary>Accepted dynamic-environment revision, or zero when none exists.</summary>
+        public readonly long EnvironmentRevision;
+        /// <summary>Resolved local air, precipitation, wind, wetness and visibility.</summary>
+        public readonly WeatherState Weather;
+        /// <summary>UC-T08-07: astronomy resolved by the existing weather clock at this sample's authoritative instant.</summary>
+        public readonly ClockState Clock;
+        /// <summary>Captured dimensionless haze offset; the lighting owner adds its authored turbidity and applies the existing model limits.</summary>
+        public readonly float TurbidityBias;
+        /// <summary>Captured photographic exposure offset in EV stops; the lighting owner clamps the effective offset to -16..16.</summary>
+        public readonly float ExposureBiasEv;
+        /// <summary>Captured artistic sky tint: positive warms, negative cools; absolute magnitude is clamped to 0..1 when applied.</summary>
+        public readonly float SkyTint;
+        /// <summary>Captured additive ambient-strength bias; the effective multiplier is max(0, 1 + bias).</summary>
+        public readonly float AmbientScaleBias;
+        internal EnvironmentSampleProduct(System.Guid world, Vector3 position, double instant, long climate, long environment, WeatherState weather,
+            ClockState clock, float turbidityBias, float exposureBiasEv, float skyTint, float ambientScaleBias)
+        {
+            WorldId = world; PositionMetres = position; WorldInstantSeconds = instant; ClimateRevision = climate; EnvironmentRevision = environment; Weather = weather;
+            Clock = clock; TurbidityBias = turbidityBias; ExposureBiasEv = exposureBiasEv; SkyTint = skyTint; AmbientScaleBias = ambientScaleBias;
+        }
+    }
+
     /// <summary>The air mass over a point, by moisture source and thermal origin.</summary>
     public enum AirMassKind
     {
@@ -117,6 +151,24 @@ namespace UniverseCreator.Weather
             lightningActivity = b.lightningActivity;
             airMassKind = b.airMassKind;
             surfaceFriction01 = b.surfaceFriction01;
+        }
+
+        // UC-T08-09: a value copy preserves every atmospheric field without another builder/authority.
+        private WeatherState(in WeatherState source, float wetness01, float depthMetres)
+        {
+            this = source; wetness = wetness01; snowDepthM = depthMetres;
+        }
+
+        /// <summary>Returns an immutable copy with sampled surface storage; all clock-independent atmospheric fields are retained.</summary>
+        /// <param name="wetness01">Finite stored wetness, 0..1.</param>
+        /// <param name="depthMetres">Finite stored snow display depth, at least zero metres.</param>
+        /// <returns>A value copy; the original accepted reading is unchanged.</returns>
+        /// <exception cref="System.ArgumentOutOfRangeException">Either surface value is invalid.</exception>
+        internal WeatherState WithSurfaceResponse(float wetness01, float depthMetres)
+        {
+            if (!ClimateBaselineProduct.Finite(wetness01) || wetness01 < 0 || wetness01 > 1 || !ClimateBaselineProduct.Finite(depthMetres) || depthMetres < 0)
+                throw new System.ArgumentOutOfRangeException(nameof(wetness01));
+            return new WeatherState(this, wetness01, depthMetres);
         }
 
         /// <summary>

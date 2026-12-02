@@ -60,6 +60,7 @@ struct Varyings
     half3  normalWS                 : TEXCOORD4;
     half4  tangentWS                : TEXCOORD5;   // w = sign
     half4  fogFactorAndVertexLight  : TEXCOORD6;
+    half3  vertexSH                 : TEXCOORD8;   // UC repair 29: vertex/mixed SH must reach SAMPLE_GI intact.
 
 #if defined(REQUIRES_VERTEX_SHADOW_COORD_INTERPOLATOR)
     float4 shadowCoord              : TEXCOORD7;
@@ -116,7 +117,15 @@ half4 UCHeightBlend(half4 weights, half4 heights, half transition)
     // and the whole surface goes NaN, which reads as black on most GPUs.
     half t = max(transition, 0.001h);
 
-    half maxHeight = max(max(heights.x, heights.y), max(heights.z, heights.w));
+    // UC-T07-06: an absent tall material must not suppress materials that actually cover this pixel.
+    weights = max(weights, 0.0h);
+    half coverage = dot(weights, half4(1, 1, 1, 1));
+    weights = coverage > 0.0001h ? weights / coverage : half4(1, 0, 0, 0);
+    half maxHeight = -65504.0h;
+    if (weights.x > 0) maxHeight = max(maxHeight, heights.x);
+    if (weights.y > 0) maxHeight = max(maxHeight, heights.y);
+    if (weights.z > 0) maxHeight = max(maxHeight, heights.z);
+    if (weights.w > 0) maxHeight = max(maxHeight, heights.w);
 
     // Only materials within `t` of the tallest still contribute. The saturate
     // keeps a layer that is far below from going negative.
@@ -132,22 +141,46 @@ half3 UCTriplanarWeights(half3 normalWS)
 {
     // Power sharpens the transition between the three projections; without it
     // a 45-degree face shows all three blended at once and loses contrast.
-    half3 w = pow(abs(normalWS), 4.0h);
+    half3 w = pow(abs(normalWS), clamp(_UCTriplanarSharpness, 1.0h, 8.0h)); // UC-T07-11: authored sharpness reaches the real projection weights.
     return w / max(w.x + w.y + w.z, 0.0001h);
 }
 
 /// Triplanar sample through the shared linear-repeat sampler. Terrain UVs
 /// stretch badly on a near-vertical face - that stretching is exactly what
 /// makes a cliff read as smeared - so these materials project from world space.
-half4 UCTriplanar(TEXTURE2D_PARAM(tex, samp), float3 positionWS, half3 w, float scale)
+half4 UCTriplanar(TEXTURE2D_PARAM(tex, samp), float3 positionWS, half3 w, half3 geometricNormal, float scale)
 {
     float3 uvw = positionWS / max(scale, 0.001);
+    half3 axisSign = half3(geometricNormal.x < 0 ? -1 : 1, geometricNormal.y < 0 ? -1 : 1, geometricNormal.z < 0 ? -1 : 1);
 
-    half4 x = SAMPLE_TEXTURE2D(tex, samp, uvw.zy);
-    half4 y = SAMPLE_TEXTURE2D(tex, samp, uvw.xz);
-    half4 z = SAMPLE_TEXTURE2D(tex, samp, uvw.xy);
+    // UC-T07-11: right-handed projection bases shared by colour and decoded normals, including negative world axes.
+    half4 x = SAMPLE_TEXTURE2D(tex, samp, float2(-axisSign.x * uvw.z, uvw.y));
+    half4 y = SAMPLE_TEXTURE2D(tex, samp, float2(uvw.x, -axisSign.y * uvw.z));
+    half4 z = SAMPLE_TEXTURE2D(tex, samp, float2(axisSign.z * uvw.x, uvw.y));
 
     return x * w.x + y * w.y + z * w.z;
+}
+
+// UC-T07-11: shortest-arc rotation maps each projection's normal to the terrain's geometric normal.
+// The chosen axis has a nonnegative dot product with geometry, so this never encounters the antiparallel singularity.
+half3 UCProjectNormal(half3 detail, half3 axis, half3 geometricNormal)
+{
+    half3 v = cross(axis, geometricNormal);
+    half3 first = cross(v, detail);
+    return detail + first + cross(v, first) / max(1.0h + dot(axis, geometricNormal), 0.0001h);
+}
+
+half3 UCTriplanarNormalWS(TEXTURE2D_PARAM(tex, samp), float3 positionWS, half3 w, half3 geometricNormal, float scale, half strength)
+{
+    float3 uvw = positionWS / max(scale, 0.001);
+    half3 s = half3(geometricNormal.x < 0 ? -1 : 1, geometricNormal.y < 0 ? -1 : 1, geometricNormal.z < 0 ? -1 : 1);
+    half3 nx = UnpackNormalScale(SAMPLE_TEXTURE2D(tex, samp, float2(-s.x * uvw.z, uvw.y)), strength);
+    half3 ny = UnpackNormalScale(SAMPLE_TEXTURE2D(tex, samp, float2(uvw.x, -s.y * uvw.z)), strength);
+    half3 nz = UnpackNormalScale(SAMPLE_TEXTURE2D(tex, samp, float2(s.z * uvw.x, uvw.y)), strength);
+    half3 x = UCProjectNormal(half3(s.x * nx.z, nx.y, -s.x * nx.x), half3(s.x, 0, 0), geometricNormal);
+    half3 y = UCProjectNormal(half3(ny.x, s.y * ny.z, -s.y * ny.y), half3(0, s.y, 0), geometricNormal);
+    half3 z = UCProjectNormal(half3(s.z * nz.x, nz.y, s.z * nz.z), half3(0, 0, s.z), geometricNormal);
+    return normalize(x * w.x + y * w.y + z * w.z);
 }
 
 /// Rec. 709 luma. Used by the saturation control so desaturating keeps
@@ -202,6 +235,7 @@ Varyings UCTerrainVert(Attributes input)
     half3 tangentWS = cross(GetObjectToWorldMatrix()._13_23_33, normalWS);
 
     output.normalWS  = normalWS;
+    output.vertexSH  = SampleSHVertex(normalWS);
     output.tangentWS = half4(tangentWS, 1.0h);
     output.positionWS = vertexInput.positionWS;
     output.positionCS = vertexInput.positionCS;
@@ -229,13 +263,14 @@ half4 UCTerrainFrag(Varyings input) : SV_Target
 {
     UNITY_SETUP_INSTANCE_ID(input);
     UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+    UCClipSurface(input.uvControlAndLM.xy); // UC-T07-06: same clipping in forward/shadow/depth.
 
 #ifdef _ALPHATEST_ON
     ClipHoles(input.uvControlAndLM.xy);
 #endif
 
     float2 uvControl = input.uvControlAndLM.xy;
-    half4 splatControl = SAMPLE_TEXTURE2D(_Control, sampler_Control, uvControl);
+    half4 splatControl = SAMPLE_TEXTURE2D(_Control, sampler_Control, UCControlUV(uvControl)); // UC-T07-11: continuous control mapping agrees with endpoint-lattice Apply and clipping.
 
     // ---- 1b. tiling break-up: noise-perturbed UV domain warp ----
     // A repeating albedo/normal tile reads as a visible grid once the camera is
@@ -308,21 +343,22 @@ half4 UCTerrainFrag(Varyings input) : SV_Target
 
     // Smoothness source 0 means "from the albedo alpha", 1 means "from the mask
     // alpha". Unity exposes this per layer, so it is resolved per layer here.
-    half smooth0 = lerp(albedo0.a, mask0.a, _SmoothnessSource0) * _Smoothness0;
-    half smooth1 = lerp(albedo1.a, mask1.a, _SmoothnessSource1) * _Smoothness1;
-    half smooth2 = lerp(albedo2.a, mask2.a, _SmoothnessSource2) * _Smoothness2;
-    half smooth3 = lerp(albedo3.a, mask3.a, _SmoothnessSource3) * _Smoothness3;
+    // UC-T07-06: opacity alpha never becomes smoothness; absent masks preserve the authored scalar.
+    half smooth0 = lerp(albedo0.a, lerp(1.0h, mask0.a, _LayerHasMask0), max(_SmoothnessSource0, _UC_LayerAlphaOpacity.x)) * _Smoothness0;
+    half smooth1 = lerp(albedo1.a, lerp(1.0h, mask1.a, _LayerHasMask1), max(_SmoothnessSource1, _UC_LayerAlphaOpacity.y)) * _Smoothness1;
+    half smooth2 = lerp(albedo2.a, lerp(1.0h, mask2.a, _LayerHasMask2), max(_SmoothnessSource2, _UC_LayerAlphaOpacity.z)) * _Smoothness2;
+    half smooth3 = lerp(albedo3.a, lerp(1.0h, mask3.a, _LayerHasMask3), max(_SmoothnessSource3, _UC_LayerAlphaOpacity.w)) * _Smoothness3;
 
     half smoothness = smooth0 * splatControl.r + smooth1 * splatControl.g
                     + smooth2 * splatControl.b + smooth3 * splatControl.a;
 
-    half metallic = mask0.r * _Metallic0 * splatControl.r
-                  + mask1.r * _Metallic1 * splatControl.g
-                  + mask2.r * _Metallic2 * splatControl.b
-                  + mask3.r * _Metallic3 * splatControl.a;
+    half metallic = lerp(1.0h, mask0.r, _LayerHasMask0) * _Metallic0 * splatControl.r
+                  + lerp(1.0h, mask1.r, _LayerHasMask1) * _Metallic1 * splatControl.g
+                  + lerp(1.0h, mask2.r, _LayerHasMask2) * _Metallic2 * splatControl.b
+                  + lerp(1.0h, mask3.r, _LayerHasMask3) * _Metallic3 * splatControl.a;
 
-    half occlusion = mask0.g * splatControl.r + mask1.g * splatControl.g
-                   + mask2.g * splatControl.b + mask3.g * splatControl.a;
+    half occlusion = mask0.g * _UC_LayerOcclusion.x * splatControl.r + mask1.g * _UC_LayerOcclusion.y * splatControl.g
+                   + mask2.g * _UC_LayerOcclusion.z * splatControl.b + mask3.g * _UC_LayerOcclusion.w * splatControl.a;
 
     // Blended mask height, reused by cavity darkening and by mud pooling. Low
     // values mean recessed, which is where both contact shadow and mud collect.
@@ -468,14 +504,13 @@ half4 UCTerrainFrag(Varyings input) : SV_Target
 
         half3 triW = UCTriplanarWeights(geoNormalWS);
 
-        half4 slopeAlbedo = UCTriplanar(TEXTURE2D_ARGS(_SlopeTex, sampler_linear_repeat),
-                                        input.positionWS, triW, _SlopeTriplanarScale);
-        half4 slopeNrmTex = UCTriplanar(TEXTURE2D_ARGS(_SlopeNormal, sampler_linear_repeat),
-                                        input.positionWS, triW, _SlopeTriplanarScale);
-
-        half3 slopeNormalTS = UnpackNormalScale(slopeNrmTex,
-                                  _SlopeNormalStrength * (1.0h - distanceFade));
-        half3 slopeNormalWS = normalize(TransformTangentToWorld(slopeNormalTS, tangentToWorld));
+        half4 slopeAlbedo = 1.0h;
+        half3 slopeNormalWS = geoNormalWS;
+        if (_UCTextureQuality < 1.5h)
+            slopeAlbedo = UCTriplanar(TEXTURE2D_ARGS(_SlopeTex, sampler_linear_repeat), input.positionWS, triW, geoNormalWS, _SlopeTriplanarScale);
+        if (_UCTextureQuality < 0.5h && distanceFade < 0.999h)
+            slopeNormalWS = UCTriplanarNormalWS(TEXTURE2D_ARGS(_SlopeNormal, sampler_linear_repeat), input.positionWS, triW, geoNormalWS,
+                _SlopeTriplanarScale, _SlopeNormalStrength * (1.0h - distanceFade));
 
         albedo     = lerp(albedo, slopeAlbedo.rgb * _SlopeColor.rgb, slopeMask);
         normalWS   = normalize(lerp(normalWS, slopeNormalWS, slopeMask));
@@ -501,17 +536,17 @@ half4 UCTerrainFrag(Varyings input) : SV_Target
         half snowAlt = (half)saturate((worldY - _SnowAltitude + snowFall) / (2.0 * snowFall));
         half snowSlope = 1.0h - UCBand(slopeDeg, _SnowSlopeLimit, max(_SnowSlopeFalloff, 0.001h));
         snowMask = saturate(snowAlt * snowSlope * _SnowCoverage);
+        if (_UCSurfaceSnow.y > 0.5h) snowMask = saturate(_UCSurfaceSnow.x * snowSlope * _SnowCoverage); // UC-T08-09: sampled snow replaces the climate-only supply when opted in.
 
         half3 triW = UCTriplanarWeights(geoNormalWS);
 
-        half4 snowAlbedo = UCTriplanar(TEXTURE2D_ARGS(_SnowTex, sampler_linear_repeat),
-                                       input.positionWS, triW, _SnowTriplanarScale);
-        half4 snowNrmTex = UCTriplanar(TEXTURE2D_ARGS(_SnowNormal, sampler_linear_repeat),
-                                       input.positionWS, triW, _SnowTriplanarScale);
-
-        half3 snowNormalTS = UnpackNormalScale(snowNrmTex,
-                                 _SnowNormalStrength * (1.0h - distanceFade));
-        half3 snowNormalWS = normalize(TransformTangentToWorld(snowNormalTS, tangentToWorld));
+        half4 snowAlbedo = 1.0h;
+        half3 snowNormalWS = geoNormalWS;
+        if (_UCTextureQuality < 1.5h)
+            snowAlbedo = UCTriplanar(TEXTURE2D_ARGS(_SnowTex, sampler_linear_repeat), input.positionWS, triW, geoNormalWS, _SnowTriplanarScale);
+        if (_UCTextureQuality < 0.5h && distanceFade < 0.999h)
+            snowNormalWS = UCTriplanarNormalWS(TEXTURE2D_ARGS(_SnowNormal, sampler_linear_repeat), input.positionWS, triW, geoNormalWS,
+                _SnowTriplanarScale, _SnowNormalStrength * (1.0h - distanceFade));
 
         albedo     = lerp(albedo, snowAlbedo.rgb * _SnowColor.rgb, snowMask);
         normalWS   = normalize(lerp(normalWS, snowNormalWS, snowMask));
@@ -534,7 +569,7 @@ half4 UCTerrainFrag(Varyings input) : SV_Target
     // the fade range it is sub-pixel noise, so it is spent there rather than
     // aliased.
 #ifdef _UC_DETAIL_ON
-    if (_EnableDetail > 0.5h)
+    if (_EnableDetail > 0.5h && _UCTextureQuality < 0.5h) // UC-T07-11: cheaper tiers skip microdetail fetches while retaining macro geography and PBR coverage.
     {
         half detailFade = 1.0h - saturate((viewDist - _DetailFadeStart)
                                         / max(_DetailFadeEnd - _DetailFadeStart, 0.001));
@@ -640,13 +675,19 @@ half4 UCTerrainFrag(Varyings input) : SV_Target
 
     metallic = saturate(metallic * _MetallicScale);
 
+#if defined(UC_REFLECTION_MASK)
+    // UC midday repair: RG stores final material roughness and local wet/puddle coverage, never normal-buffer alpha.
+    return half4(saturate(1.0h - smoothness), saturate(max(surfaceWet, surfacePuddle)), 0.0h, 1.0h);
+#endif
+
     // ---- 13. emission ----
-    half3 emission = half3(0, 0, 0);
+    half3 emission = _UC_LayerEmission0.rgb * splatControl.r + _UC_LayerEmission1.rgb * splatControl.g
+                   + _UC_LayerEmission2.rgb * splatControl.b + _UC_LayerEmission3.rgb * splatControl.a; // UC-T07-06: coverage-weighted reusable layer emission.
 #ifdef _UC_EMISSION_ON
     if (_EnableEmission > 0.5h)
     {
         half3 emissionTex = SAMPLE_TEXTURE2D(_EmissionMap, sampler_linear_repeat, uvControl).rgb;
-        emission = emissionTex * _EmissionColor.rgb * _EmissionIntensity;
+        emission += emissionTex * _EmissionColor.rgb * _EmissionIntensity;
     }
 #endif
 
@@ -673,7 +714,7 @@ half4 UCTerrainFrag(Varyings input) : SV_Target
 
     inputData.fogCoord = InitializeInputDataFog(float4(input.positionWS, 1.0), input.fogFactorAndVertexLight.x);
     inputData.vertexLighting = input.fogFactorAndVertexLight.yzw;
-    inputData.bakedGI = SAMPLE_GI(input.uvControlAndLM.zw, SampleSHPixel(half3(0,0,0), normalWS), normalWS);
+    inputData.bakedGI = SAMPLE_GI(input.uvControlAndLM.zw, input.vertexSH, normalWS);
     // The ground is the reference every scattered thing is matched against: read the shared
     // grid here so terrain, vegetation and water all draw their ambient from one source and
     // agree at any shared point. No grid bound yet, and the engine ambient stands unchanged.

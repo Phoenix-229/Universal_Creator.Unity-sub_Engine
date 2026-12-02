@@ -56,7 +56,9 @@ namespace UniverseCreator.Nodes.Outputs
             new Port("In Cloud Bias",       PortType.Matrix, PortDirection.Input),
             new Port("In Snow Bias",        PortType.Matrix, PortDirection.Input),
             new Port("In Storm Bias",       PortType.Matrix, PortDirection.Input),
-            new Port("In Turbidity Bias",   PortType.Matrix, PortDirection.Input)
+            new Port("In Turbidity Bias",   PortType.Matrix, PortDirection.Input),
+            new Port("Climate Baseline",   PortType.Climate, PortDirection.Input), // UC-T08-03: existing bias ports retain their indices.
+            new Port("Weather Regions",    PortType.Weather, PortDirection.Input) // UC-T08-06: append; never move an existing saved wire.
         };
 
         public override Port[] GetInputs() { return Ins; }
@@ -65,6 +67,14 @@ namespace UniverseCreator.Nodes.Outputs
         public override object Generate(int outputIndex, TileData tile, StopToken stop)
         {
             if (tile == null) return null;
+
+            // UC-T08-03: a climate-only terminal publishes even when no short-term bias matrices are wired.
+            var climate = tile.PullInput(this, 8, stop) as Weather.ClimateBaselineProduct;
+            if (stop != null && stop.StopRequested) return null;
+            if (climate != null) tile.outputs.climateBaseline = climate;
+            var regions = tile.PullInput(this, 9, stop) as Weather.WeatherRegionProduct;
+            if (stop != null && stop.StopRequested) return null;
+            if (regions != null) tile.outputs.weatherRegions = regions;
 
             Matrix precip = GetInputMatrix(tile, 0, stop);
             if (stop != null && stop.StopRequested) return null;

@@ -7,7 +7,7 @@
 //
 //  THE CREATE BUTTONS
 //  ------------------
-//  Ocean, Lake, River and Pool are the same four presets as the GameObject menu,
+//  Ocean, Lake, River, Pool and Swamp are the same presets as the GameObject menu,
 //  and they call the same code - UniverseCreatorMenus.SpawnWater. They are here
 //  because the menu parents a new body under "the selected world's WaterSystem",
 //  and when this inspector is open the selection IS a WaterSystem, so the menu's
@@ -58,8 +58,10 @@ namespace UniverseCreator.Editor.Inspectors
         //  INSPECTOR
         // =====================================================================
 
+        /// <summary>Shows graph assignment for an unconfigured owning world; otherwise exposes the saved water controls without replacing terrain.</summary>
         public override void OnInspectorGUI()
         {
+            if (UCInspectorUI.DrawMissingTerrainGraph(targets)) return; // UC repair 31: assignment only while the parent is unconfigured.
             UCWaterSystemManager manager = Manager;
             if (manager == null) return;
 
@@ -115,7 +117,7 @@ namespace UniverseCreator.Editor.Inspectors
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
 
             EditorGUILayout.LabelField(
-                "Adds a body under this object, preset and built once. The same four " +
+                "Adds a body under this object, preset and built once. The same " +
                 "presets as GameObject > 3D Object > Universe Creator > Water.",
                 EditorStyles.wordWrappedMiniLabel);
 
@@ -131,6 +133,12 @@ namespace UniverseCreator.Editor.Inspectors
                     "with twelve points and snapped to the ground under it."),
                     UCInspectorUI.ButtonBlue, 26))
                 Create(manager, UniverseCreatorMenus.WaterPreset.Lake);
+
+            if (ActionButton(new GUIContent("River", "An open spline course of child " +
+                    "nodes, seeded with a short starter run. Ctrl+Click the terrain to " +
+                    "add nodes; each node edits its own width/depth/flow."),
+                    UCInspectorUI.ButtonBlue, 26))
+                Create(manager, UniverseCreatorMenus.WaterPreset.River);
             EditorGUILayout.EndHorizontal();
 
             EditorGUILayout.BeginHorizontal();
@@ -138,6 +146,11 @@ namespace UniverseCreator.Editor.Inspectors
                     "its own floor depth rather than the terrain, so it works indoors."),
                     UCInspectorUI.ButtonBlue, 26))
                 Create(manager, UniverseCreatorMenus.WaterPreset.Pool);
+
+            if (ActionButton(new GUIContent("Swamp", "A closed polygon like a lake but " +
+                    "shallow and still, seeded and snapped to the ground under it."),
+                    UCInspectorUI.ButtonBlue, 26))
+                Create(manager, UniverseCreatorMenus.WaterPreset.Swamp);
             EditorGUILayout.EndHorizontal();
 
             if (!manager.HandPlacedEnabled)
@@ -387,10 +400,10 @@ namespace UniverseCreator.Editor.Inspectors
 
         private void RebuildAll(UCWaterSystemManager manager)
         {
-            UCWaterBody[] bodies = manager.Bodies;
+            UCWaterBody[] bodies = UCWaterBody.GetWaterRebuildOrder(manager.Bodies); // UC-T04-07: the existing yielding owner follows dependency order.
 
             UCBatchRunner.Run(BatchKey("Rebuild"), "Rebuilding water", bodies.Length,
-                i => UCWaterSystemManager.RebuildBody(bodies[i]),
+                i => bodies[i].RebuildOrderedWaterBody(),
                 () => Repaint());
         }
 

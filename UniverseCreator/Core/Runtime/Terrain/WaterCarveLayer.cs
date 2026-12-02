@@ -82,6 +82,60 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         public List<float> ringDepths = new List<float>();
 
+        // ---- River bodies (open course + width + descending bed) ------------
+        //
+        //  A river is NOT a ring. It is an open centreline with a half-width and a
+        //  bed that descends along its length (the step-4 solve). These fields carry
+        //  that, and HeightAt/IsDryBankSample branch to the river path when isRiver is
+        //  set, so the lake/ocean ring path above is completely untouched.
+
+        /// <summary>True when this layer carves a river course rather than a ring body.</summary>
+        public bool isRiver;
+
+        /// <summary>0 = the clean geometric channel, 1 = natural (default), 2 = very rugged. Scales the
+        /// pool-and-riffle bed, the wandering bank line and the uneven floodplain shelf.</summary>
+        public float riverRuggedness = 1f;
+
+        /// <summary>Seed for the river's natural variation; the same seed always cuts the same river.</summary>
+        public int riverSeed = 0;
+
+        /// <summary>Most ground beside the channel that may be RAISED to meet the waterline, metres.
+        /// Stops water hanging over a drop-off where the hillside falls away sideways.</summary>
+        public float riverMaxRaiseM = 2f;
+
+        /// <summary>Per course point, 0..1: how much of a flood plain the river has there. Null = full
+        /// everywhere. Driven by the nodes' Flood Plain Start / End ticks.</summary>
+        public float[] riverFloodWeight;
+
+        /// <summary>True when the river FOLLOWS a procedural trench: it reads the ground and digs nothing.</summary>
+        public bool followOnly;
+
+        /// <summary>Course centreline in world metres (open). Set by SetRiverCourse.</summary>
+        public List<Vector3> courseWorld = new List<Vector3>();
+
+        /// <summary>Per-node bed (thalweg) elevation in world metres - the step-4 solve. Descends.</summary>
+        public float[] riverBedY;
+
+        /// <summary>Per-node cumulative plan arc length in metres (parallel to courseWorld).</summary>
+        public float[] riverArc;
+
+        /// <summary>Per-node channel half-width in metres (0 falls back to the default below).</summary>
+        public float[] riverHalfWidth;
+
+        /// <summary>Per-node channel depth in metres (0 falls back to the default below).</summary>
+        public float[] riverDepthM;
+
+        /// <summary>Fallbacks where a per-node channel value is unauthored, in metres.</summary>
+        public float riverDefaultHalfWidthM = 3f;
+        public float riverDefaultDepthM = 2f;
+
+        /// <summary>Per-node signed plan curvature (G-X1): + = left turn, − = right, 0 = straight.
+        /// Null leaves the channel section symmetric (back-compatible).</summary>
+        public float[] riverCurvature;
+
+        /// <summary>Largest |curvature| over the course, the G-X1 cur_max normaliser.</summary>
+        public float riverCurvatureMax;
+
         /// <summary>
         /// Round the shoreline but dig nothing.
         ///
@@ -141,6 +195,17 @@ namespace UniverseCreator.TerrainSystem
         /// of one bay or one bar.</summary>
         public float basinFeatureMetres = 60f;
 
+        [System.NonSerialized] private LakeFormationMath.Prepared lakeFormation;
+
+        /// <summary>Captures the saved formation under this accepted world-metre ring, once per body rebuild.</summary>
+        /// <param name="family">Legacy or one of the eleven natural basin families.</param>
+        /// <param name="sedimentation">Finite fraction 0..1; softens later sediment relief without moving the shoreline.</param>
+        /// <exception cref="System.ArgumentException">Unsupported settings or an invalid accepted ring.</exception>
+        internal void PrepareLakeFormation(LakeFormation family, float sedimentation)
+        {
+            lakeFormation = LakeFormationMath.Prepare(family, sedimentation, ringPoints);
+        }
+
         // =====================================================================
         //  EDGE QUALITY
         // =====================================================================
@@ -165,77 +230,12 @@ namespace UniverseCreator.TerrainSystem
         /// <summary>How much of the way to the cap the ground is pulled, 0..1.</summary>
         public float corridorStrength = 0.6f;
 
-        // =====================================================================
-        //  THE RIVER VALLEY  (the floodplain sag)
-        //
-        //  corridorMetres above is a CEILING: it shaves ground that stands too
-        //  high too close to the water, which stops a channel crossing a hillside
-        //  reading as a slot sawn through a cliff. On ground that is already
-        //  gentle it does nothing at all, by design - and that is why a river laid
-        //  across a plain still had no valley. It sat in a channel cut straight
-        //  into flat ground, banks and all, which is the one place a real river
-        //  never is.
-        //
-        //  A real river of any size occupies a valley it cut itself: a floodplain
-        //  a little above the water, wider than the channel, with the untouched
-        //  land beyond it. It is visible in the dry season as a shallow trough and
-        //  it is what the water spreads into when the river is high. So the dig
-        //  lowers a band either side of the bank toward that floodplain level -
-        //  the SAG - and the ceiling above keeps doing its separate job.
-        //
-        //  Only big rivers get one, because only big rivers make one. A headwater
-        //  stream runs in a V-notch it has not had the discharge to widen; the
-        //  floodplain appears downstream as the channel grows. The gate is the
-        //  LOCAL channel width, so one river develops its valley along its own
-        //  length exactly the way a real one does, and no per-body flag is needed
-        //  to say which rivers are big.
-        //
-        //  Bounds, in channel widths, so the numbers hold at every scale:
-        //    sag band   1 x local width beyond the bank, capped by the corridor.
-        //               With the channel itself that is a valley floor about
-        //               three widths across, which is the low end of the
-        //               measured range for a meandering river and the right end
-        //               to be conservative at.
-        //    sag depth  1 x local channel depth below the surrounding ground,
-        //               and never below the water: the trough is of the river's
-        //               own scale, not a second excavation.
-        //    freeboard  half the channel depth held between the floodplain and
-        //               the water, so the valley floor is dry land at normal
-        //               flow rather than a sheet of marsh at waterline.
-        // =====================================================================
-
-        /// <summary>Local channel width, in metres, at which a river starts to cut a
-        /// floodplain. Below it the reach keeps the plain bank it has - a stream in a
-        /// notch - and the sag is off entirely. Lowered 2026-09-19 from 8 m: generated
-        /// rivers floor at 4 m wide, and at the old onset every one of them read as a slot
-        /// with no floodplain. From 3 m up a river now eases in a gentle plain.</summary>
-        public const float ValleyOnsetWidthMetres = 3f;
-
-        /// <summary>Local width at which the floodplain is fully developed. Between the
-        /// onset and here it eases in, so a river that widens downstream grows its
-        /// valley along its length instead of gaining one at a step.</summary>
-        public const float ValleyFullWidthMetres = 25f;
-
-        /// <summary>Sag band beyond the bank, in local channel widths.</summary>
-        public const float ValleyBandWidths = 1f;
-
-        /// <summary>Fraction of the beyond-bank band that is the flat floodplain SOLE, the
-        /// rest being the valley WALL that rises to meet the untouched hillside. A real
-        /// valley section is a broad near-level floor then a distinct wall, not one curved
-        /// scoop - so the sole is held flat across this fraction and only the wall fades
-        /// out. 0.6 puts most of the floor in the flat plain, which is the low-confinement
-        /// shape a meandering river builds; the wall's own steepness then comes from how
-        /// high the surrounding ground stands, so a confined reach gets a steep wall and an
-        /// open one a gentle wall with no per-reach flag.</summary>
-        public const float ValleySoleFraction = 0.6f;
-
-        /// <summary>Dry height held between the floodplain and the water, in local
-        /// channel depths.</summary>
-        public const float ValleyFreeboardDepths = 0.5f;
-
-        /// <summary>Set false to build a river with no valley at all - a canal, a
-        /// millrace, anything cut by hand rather than by water.</summary>
-        public bool valley = true;
+        // The "river valley / floodplain sag" band (ValleyOnset/Full/Band/Sole/Freeboard
+        // constants and the per-body `valley` toggle) was removed in the river teardown -
+        // it was river-only, inert for every surviving body (localValleyWiden was pinned
+        // to 1), and grep-confirmed unreferenced. The rebuilt river cuts its own banks
+        // and floodplain in RiverHeightAt instead. corridorMetres above stays - it is the
+        // live lake/ocean valley-gradient CAP.
 
         // =====================================================================
         //  RUGGEDNESS
@@ -284,7 +284,362 @@ namespace UniverseCreator.TerrainSystem
 
         public bool HasShape
         {
-            get { return ringPoints != null && ringPoints.Count >= 3; }
+            get
+            {
+                if (isRiver) return courseWorld != null && courseWorld.Count >= 2;
+                return ringPoints != null && ringPoints.Count >= 3;
+            }
+        }
+
+        /// <summary>Widest half-width over the course, for the river's outside reach and bounds.</summary>
+        private float RiverMaxHalfWidth()
+        {
+            float w = riverDefaultHalfWidthM;
+            if (riverHalfWidth != null)
+                for (int i = 0; i < riverHalfWidth.Length; i++)
+                    if (riverHalfWidth[i] > w) w = riverHalfWidth[i];
+            return Mathf.Max(0f, w);
+        }
+
+        /// <summary>Narrowest half-width over the course, for the anti-alias sub-sample count.</summary>
+        private float RiverMinHalfWidth()
+        {
+            float w = riverDefaultHalfWidthM;
+            if (riverHalfWidth != null)
+                for (int i = 0; i < riverHalfWidth.Length; i++)
+                    if (riverHalfWidth[i] > 0f && riverHalfWidth[i] < w) w = riverHalfWidth[i];
+            return Mathf.Max(0.25f, w);
+        }
+
+        /// <summary>
+        /// Hands this layer a solved river course so it carves a swept channel. The
+        /// course is the centreline (world), bedY the step-4 descending thalweg, arc
+        /// the per-node cumulative plan length, halfWidth/depth the per-node section
+        /// (null or &lt;=0 entries use the defaults). Call RecomputeBounds after.
+        /// </summary>
+        public void SetRiverCourse(IList<Vector3> course, float[] bedY, float[] arc,
+                                   float[] halfWidth, float[] depth)
+        {
+            isRiver = true;
+            if (courseWorld == null) courseWorld = new List<Vector3>();
+            courseWorld.Clear();
+            if (course != null)
+                for (int i = 0; i < course.Count; i++) courseWorld.Add(course[i]);
+            riverBedY = bedY;
+            riverArc = arc;
+            riverHalfWidth = halfWidth;
+            riverDepthM = depth;
+        }
+
+        /// <summary>
+        /// Supplies the per-node signed curvature (G-X1) so the channel section skews
+        /// its pool toward the outer bank of a bend. Call after SetRiverCourse. Null or
+        /// a flat course leaves the section symmetric.
+        /// </summary>
+        public void SetRiverCurvature(float[] curvature)
+        {
+            riverCurvature = curvature;
+            riverCurvatureMax = 0f;
+            if (curvature != null)
+                for (int i = 0; i < curvature.Length; i++)
+                {
+                    float a = Mathf.Abs(curvature[i]);
+                    if (a > riverCurvatureMax) riverCurvatureMax = a;
+                }
+        }
+
+        /// <summary>
+        /// Nearest point on the open centreline to a world XZ: the lateral
+        /// (perpendicular) distance in metres and the arc length at the foot of that
+        /// perpendicular. Plan (XZ) only - the vertical is the bed's own business.
+        /// </summary>
+        private void NearestOnCourse(float worldX, float worldZ,
+                                     out float lateralM, out float arcM, out float signedLateral)
+        {
+            lateralM = float.MaxValue;
+            arcM = 0f;
+            signedLateral = 0f;
+            if (courseWorld == null || courseWorld.Count < 2) return;
+
+            float running = 0f;
+            for (int i = 0; i < courseWorld.Count - 1; i++)
+            {
+                Vector3 a = courseWorld[i];
+                Vector3 b = courseWorld[i + 1];
+                float dx = b.x - a.x, dz = b.z - a.z;
+                float segLen = Mathf.Sqrt(dx * dx + dz * dz);
+
+                float t = 0f;
+                if (segLen > 1e-5f)
+                    t = Mathf.Clamp01(((worldX - a.x) * dx + (worldZ - a.z) * dz) / (segLen * segLen));
+
+                float px = a.x + dx * t, pz = a.z + dz * t;
+                float lx = worldX - px, lz = worldZ - pz;
+                float lat = Mathf.Sqrt(lx * lx + lz * lz);
+
+                if (lat < lateralM)
+                {
+                    lateralM = lat;
+                    arcM = running + segLen * t;
+                    // Signed offset: + when the sample is on the LEFT of the flow
+                    // (tangent rotated +90° in XZ is (-dz, dx)); the sign tells the
+                    // G-X1 section which bank the point is on.
+                    if (segLen > 1e-5f)
+                        signedLateral = (lx * (-dz) + lz * dx) / segLen;
+                    else
+                        signedLateral = lat;
+                }
+                running += segLen;
+            }
+        }
+
+        /// <summary>Interpolates a per-node channel array along arc; falls back when absent or &lt;=0.</summary>
+        private float SampleAlongArc(float[] values, float arc, float fallback)
+        {
+            if (values == null || riverArc == null || values.Length < 2 || riverArc.Length != values.Length)
+                return fallback;
+
+            float total = riverArc[riverArc.Length - 1];
+            float s = Mathf.Clamp(arc, 0f, total);
+
+            int hi = 1;
+            while (hi < riverArc.Length - 1 && riverArc[hi] < s) hi++;
+            int lo = hi - 1;
+
+            float span = riverArc[hi] - riverArc[lo];
+            float t = span > 1e-6f ? (s - riverArc[lo]) / span : 0f;
+            float v = Mathf.Lerp(values[lo], values[hi], t);
+            return v > 0f ? v : fallback;
+        }
+
+        private float SampleRiverHalfWidth(float arc)
+        {
+            float hw = Mathf.Max(0.1f, SampleAlongArc(riverHalfWidth, arc, riverDefaultHalfWidthM));
+            // Banks wander: +-14% at two scales, so the width is never a ruler-straight ribbon.
+            // Applied HERE so the carve, the bank zones and the water mesh all see the same width -
+            // the water stays exactly inside its banks.
+            if (riverRuggedness > 0f)
+            {
+                float n = (Noise1(arc * 0.045f, 11) - 0.5f) * 0.28f + (Noise1(arc * 0.17f, 23) - 0.5f) * 0.12f;
+                hw *= 1f + n * riverRuggedness;
+            }
+            return Mathf.Max(0.1f, hw);
+        }
+
+        private float Noise1(float x, int salt)
+        {
+            return Mathf.PerlinNoise(x + salt * 37.31f + riverSeed * 0.7133f, salt * 5.17f + riverSeed * 0.311f);
+        }
+
+        private float Noise2(float x, float z, int salt)
+        {
+            return Mathf.PerlinNoise(x + salt * 19.7f + riverSeed * 0.913f, z + salt * 7.3f - riverSeed * 0.457f);
+        }
+
+        private float SampleRiverDepth(float arc)
+        {
+            return Mathf.Max(0.05f, SampleAlongArc(riverDepthM, arc, riverDefaultDepthM));
+        }
+
+        /// <summary>Bed (thalweg) elevation interpolated along arc; NaN when unsolved.</summary>
+        private float SampleRiverBedY(float arc)
+        {
+            if (riverBedY == null || riverArc == null
+                || riverBedY.Length != riverArc.Length || riverBedY.Length < 2)
+                return float.NaN;
+
+            float total = riverArc[riverArc.Length - 1];
+            float s = Mathf.Clamp(arc, 0f, total);
+
+            int hi = 1;
+            while (hi < riverArc.Length - 1 && riverArc[hi] < s) hi++;
+            int lo = hi - 1;
+
+            float span = riverArc[hi] - riverArc[lo];
+            float t = span > 1e-6f ? (s - riverArc[lo]) / span : 0f;
+            return Mathf.Lerp(riverBedY[lo], riverBedY[hi], t);
+        }
+
+        /// <summary>Signed curvature interpolated along arc (0 when none supplied).</summary>
+        private float SampleCurvature(float arc)
+        {
+            if (riverCurvature == null || riverArc == null
+                || riverCurvature.Length != riverArc.Length || riverCurvature.Length < 2)
+                return 0f;
+
+            float total = riverArc[riverArc.Length - 1];
+            float s = Mathf.Clamp(arc, 0f, total);
+
+            int hi = 1;
+            while (hi < riverArc.Length - 1 && riverArc[hi] < s) hi++;
+            int lo = hi - 1;
+
+            float span = riverArc[hi] - riverArc[lo];
+            float t = span > 1e-6f ? (s - riverArc[lo]) / span : 0f;
+            return Mathf.Lerp(riverCurvature[lo], riverCurvature[hi], t);
+        }
+
+        /// <summary>
+        /// The swept channel cross-section at a world XZ. Inside the half-width the
+        /// bed is a parabola rising from the thalweg (bedY) to the waterline
+        /// (bedY+depth) at the bank; beyond it the bank eases from the waterline back
+        /// up to the existing ground over bevel+corridor. Deepening-only: returns
+        /// Min(existing, profile), so the river only ever lowers ground and two
+        /// applies of the same course give the same result.
+        /// </summary>
+        private float RiverHeightAt(float worldX, float worldZ, float existingY)
+        {
+            float lat, arc, signed;
+            NearestOnCourse(worldX, worldZ, out lat, out arc, out signed);
+
+            float bedY = SampleRiverBedY(arc);
+            if (float.IsNaN(bedY)) return existingY;   // no solve yet - carve nothing
+            if (followOnly) return existingY;           // following a procedural trench: read it, never dig
+
+            float halfW = SampleRiverHalfWidth(arc);
+            float depth = SampleRiverDepth(arc);
+            float waterline = bedY + depth;            // the bank top meets the water surface
+
+            float profile;
+            if (lat <= halfW)
+            {
+                // G-X1: curvature-driven asymmetric section. The cross-profile is
+                // n_z = 4·Y^L·(1−Y^L) with Y running 0 at the OUTER bank to 1 at the
+                // inner. B = 0.5(1−|cur|/cur_max) and L = −log2/log B: a straight reach
+                // (cur=0) gives B=0.5, L=1 and a symmetric parabola (thalweg at centre);
+                // a bend gives L<1, pushing the deepest point (the pool) toward Y=0 —
+                // the outer bank — and leaving the inner bank shallow as a point-bar.
+                // The turn SIGN decides which physical bank is the outer one (Y=0).
+                float cur = SampleCurvature(arc);
+                float B = 0.5f * (1f - Mathf.Min(1f, Mathf.Abs(cur) / Mathf.Max(1e-4f, riverCurvatureMax)));
+                B = Mathf.Clamp(B, 0.06f, 0.5f);
+                float L = -Mathf.Log(2f) / Mathf.Log(B);          // (0,1], 1 straight -> 0 sharp
+
+                float hw = Mathf.Max(1e-4f, halfW);
+                // Left turn (cur>0): outer bank is the RIGHT (signed<0) -> that side is Y=0.
+                // Right turn (cur<0): outer bank is the LEFT (signed>0) -> that side is Y=0.
+                float Y = cur >= 0f
+                    ? Mathf.Clamp01((signed + hw) / (2f * hw))
+                    : Mathf.Clamp01((hw - signed) / (2f * hw));
+
+                float yl = Mathf.Pow(Y, L);
+                float nz = Mathf.Clamp01(4f * yl * (1f - yl));    // 0 at banks, 1 at the pool
+
+                // Natural bed: pools and riffles along the flow plus gravel-scale unevenness across it.
+                // Scaled by nz, so it is ZERO at the bank - the waterline never moves, the water stays
+                // inline with the bank - and it only ever digs the bed deeper or leaves it, never above it.
+                float rough = 0f;
+                if (riverRuggedness > 0f)
+                {
+                    float poolRiffle = Noise1(arc * 0.06f, 3);                    // long wavelength
+                    float gravel     = Noise2(worldX * 0.45f, worldZ * 0.45f, 5); // short wavelength
+                    rough = ((poolRiffle - 0.35f) * 0.28f + (gravel - 0.5f) * 0.16f) * riverRuggedness;
+                    rough = Mathf.Max(-0.06f, rough);   // riffles may lift the bed a hair, pools dig freely
+                }
+                profile = waterline - depth * nz * (1f + rough);
+            }
+            else
+            {
+                float bevel = Mathf.Max(0f, bevelMetres);
+                float fw = riverFloodWeight != null ? Mathf.Clamp01(SampleAlongArc(riverFloodWeight, arc, 1f)) : 1f;
+                float corridor = Mathf.Max(0f, corridorMetres) * fw;   // no flood plain = just the bank bevel
+                float reach = bevel + corridor;
+                float outDist = lat - halfW;
+                if (reach <= 1e-4f || outDist >= reach) return existingY;
+
+                // G-B1: tiered bank as stacked offset levels, not one scoop. The inner
+                // part of the reach is a near-level floodplain SHELF a little above the
+                // waterline; beyond it a WALL rises to the untouched ground. Deepening-only
+                // Min below means the terrace only appears where the bank stood higher than
+                // the shelf (a real valley side), and flat ground by the water is untouched.
+                float x = outDist / reach;                        // 0 at the bank top -> 1 at the far edge
+
+                // Uneven floodplain: the shelf height and where the wall starts both wander, so the
+                // flood plain is a living surface (benches, scour, low spots) not a flat terrace.
+                float wob = riverRuggedness > 0f ? (Noise2(worldX * 0.08f, worldZ * 0.08f, 9) - 0.5f) : 0f;
+                float ShelfFraction = Mathf.Clamp(0.5f + wob * 0.35f * riverRuggedness, 0.3f, 0.7f);
+                float shelfRise = Mathf.Min(0.3f * depth, 1f) * (1f + wob * 0.8f * riverRuggedness) * Mathf.Max(0.15f, fw);
+                float shelfY = waterline + Mathf.Max(0.02f, shelfRise);
+
+                if (x <= ShelfFraction)
+                {
+                    float k = Mathf.SmoothStep(0f, 1f, x / ShelfFraction);
+                    profile = Mathf.Lerp(waterline, shelfY, k);   // waterline up onto the shelf
+                }
+                else
+                {
+                    float k = Mathf.SmoothStep(0f, 1f, (x - ShelfFraction) / (1f - ShelfFraction));
+                    profile = Mathf.Lerp(shelfY, existingY, k);   // shelf up the wall to the ground
+                }
+
+                // FIX: WATER NEVER FLOATS. Where the ground beside the channel is LOWER than the bank
+                // top (a hillside falling away sideways) the old Min left it low, so the water ribbon
+                // hung in the air over a drop. Build a low natural levee up to the profile, but only by
+                // a bounded amount and fading out across the shelf, so it reads as a bank, not a dam.
+                if (existingY < profile)
+                {
+                    float gap = profile - existingY;
+                    float maxRaise = Mathf.Max(0f, riverMaxRaiseM);
+                    if (gap <= maxRaise)
+                    {
+                        float fade = 1f - Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(x / Mathf.Max(0.3f, ShelfFraction)));
+                        return Mathf.Lerp(existingY, profile, fade);
+                    }
+                    return existingY;
+                }
+            }
+
+            // Inside the channel: ground below the profile is raised to it (bounded), so the bed and
+            // banks are continuous with the water above them.
+            if (lat <= halfW && existingY < profile)
+            {
+                float gap = profile - existingY;
+                return gap <= Mathf.Max(0f, riverMaxRaiseM) ? profile : existingY;
+            }
+
+            return Mathf.Min(existingY, profile);
+        }
+
+        /// <summary>
+        /// River surface query at a world XZ, for building the water-ribbon mesh: the
+        /// waterline (bed + depth), the bed, the local half-width and the lateral
+        /// distance to the centreline. False when this is not a river or has no solve.
+        /// </summary>
+        public bool TryRiverSurfaceAt(float worldX, float worldZ,
+                                      out float waterlineY, out float bedY,
+                                      out float halfWidthM, out float lateralM)
+        {
+            waterlineY = 0f; bedY = 0f; halfWidthM = 0f; lateralM = float.MaxValue;
+            if (!isRiver) return false;
+
+            float lat, arc;
+            NearestOnCourse(worldX, worldZ, out lat, out arc, out _);
+            float b = SampleRiverBedY(arc);
+            if (float.IsNaN(b)) return false;
+
+            bedY = b;
+            halfWidthM = SampleRiverHalfWidth(arc);
+            waterlineY = b + SampleRiverDepth(arc);
+            lateralM = lat;
+            return true;
+        }
+
+        /// <summary>
+        /// The bank dressing band at a world XZ (step 9), measured off the channel's
+        /// own lateral distance. Returns Dry for a non-river layer or a point out of
+        /// range, so a scatter pass can gate on it directly. The prototype a band
+        /// scatters is the buyer's, filled on the scatter node - this only says which
+        /// band a point is in.
+        /// </summary>
+        public RiverBankZone RiverBankZoneAt(float worldX, float worldZ, float bankBandM, float floodplainM)
+        {
+            if (!isRiver) return RiverBankZone.Dry;
+
+            float wl, bedY, halfW, lat;
+            if (!TryRiverSurfaceAt(worldX, worldZ, out wl, out bedY, out halfW, out lat))
+                return RiverBankZone.Dry;
+
+            return RiverBankZones.Classify(lat, halfW, bankBandM, floodplainM);
         }
 
         /// <summary>How far outside the shape this dig can still change a height. One
@@ -296,8 +651,16 @@ namespace UniverseCreator.TerrainSystem
         private float OutsideReach()
         {
             float corridorReach = Mathf.Max(0f, corridorMetres);
-            return Mathf.Max(0f, bevelMetres) + corridorReach;
+            float reach = Mathf.Max(0f, bevelMetres) + corridorReach;
+            // A river's cut reaches out to the far bank (half-width) plus the bank
+            // bevel and corridor, so a chunk the channel's edge touches is never
+            // rejected and the trench is not clipped flat at a seam.
+            if (isRiver) reach += RiverMaxHalfWidth();
+            return reach;
         }
+
+        /// <summary>Public reach (bevel+corridor, plus half-width for a river) for the mesh footprint.</summary>
+        public float ShapeOutsideReach() { return OutsideReach(); }
 
         /// <summary>Cheap rejection for a chunk that this dig cannot reach.</summary>
         public bool AffectsRegion(Bounds chunkWorldBounds)
@@ -319,7 +682,7 @@ namespace UniverseCreator.TerrainSystem
         /// after it fills the lists, so AffectsRegion never lies.</summary>
         public void RecomputeBounds()
         {
-            List<Vector3> pts = ringPoints;
+            List<Vector3> pts = isRiver ? courseWorld : ringPoints;
             if (pts == null || pts.Count == 0)
             {
                 worldBounds = new Bounds(Vector3.zero, Vector3.zero);
@@ -361,10 +724,11 @@ namespace UniverseCreator.TerrainSystem
         /// heights is [z,x] normalised 0..1, which is what Unity's TerrainData wants.
         /// maxHeightMetres converts between the two, and is the world's, not ours.
         /// </summary>
+        /// <remarks>UC-T04-02: read-only profiles return without changing any sample, including ring/corridor requests.</remarks>
         public void ApplyTo(float[,] heights, Bounds chunkWorldBounds,
                             float metresPerSample, float maxHeightMetres)
         {
-            if (heights == null || maxHeightMetres <= 0f) return;
+            if (followOnly || heights == null || maxHeightMetres <= 0f) return; // UC-T04-02: a read profile cannot write any terrain sample, even through direct application.
             if (!AffectsRegion(chunkWorldBounds)) return;
 
             int resZ = heights.GetLength(0);
@@ -407,6 +771,11 @@ namespace UniverseCreator.TerrainSystem
             // couple of posts across cannot alias, so it keeps the single-sample path and
             // its result is unchanged - lakes, oceans and wide rivers included.
             float narrowest = float.MaxValue;
+            // A narrow river channel on a coarse lattice aliases into disconnected
+            // pits unless each post samples its own footprint. The channel's full
+            // width (2 * half-width) is its narrowest feature, so feed that in; lakes
+            // and wide rivers keep narrowest = MaxValue and the single-sample path.
+            if (isRiver) narrowest = 2f * RiverMinHalfWidth();
             int ss = Mathf.Clamp(Mathf.CeilToInt(2f * mps / Mathf.Max(0.5f, narrowest)), 1, 3);
 
             // The dig is computed into a scratch window first, then a bounded low-pass
@@ -558,6 +927,14 @@ namespace UniverseCreator.TerrainSystem
         {
             if (!enabled || !HasShape || bevelOnly) return false;
 
+            // River: the dry bank is everything beyond the wetted half-width.
+            if (isRiver)
+            {
+                float latR, sR;
+                NearestOnCourse(worldX, worldZ, out latR, out sR, out _);
+                return latR > SampleRiverHalfWidth(sR);
+            }
+
             if (!IsIsland(worldX, worldZ))
                 return RingSignedDistance(worldX, worldZ) > 0f;
 
@@ -566,14 +943,17 @@ namespace UniverseCreator.TerrainSystem
 
         /// <summary>
         /// The bed elevation in metres at one world position, given what the terrain
-        /// was doing there. Returns existingY unchanged outside the bevel.
+        /// was doing there. Returns existingY unchanged outside the bevel or for a read-only profile.
         ///
         /// This is the single source of truth for the shape. The inspector's preview,
         /// the gizmo and the chunk apply all call it, so what is drawn is what is dug.
         /// </summary>
         public float HeightAt(float worldX, float worldZ, float existingY)
         {
-            if (!enabled || !HasShape) return existingY;
+            if (followOnly || !enabled || !HasShape) return existingY; // UC-T04-02: reject read requests before ring/corridor/river shaping.
+
+            // A river is a swept channel along an open centreline, not a ring dish.
+            if (isRiver) return RiverHeightAt(worldX, worldZ, existingY);
 
             // An ocean rounds its beach and touches nothing else. Handled before the
             // distance fields because it does not use them: the sea's edge is the
@@ -589,7 +969,6 @@ namespace UniverseCreator.TerrainSystem
             float localSurfaceY;
             float localDepth;
             float localRun;
-            float localValleyWiden = 1f;
 
             signed = RingSignedDistance(worldX, worldZ);
             localSurfaceY = surfaceY;
@@ -603,11 +982,7 @@ namespace UniverseCreator.TerrainSystem
             if (signed > 0f)
             {
                 float bevel = Mathf.Max(0f, bevelMetres);
-                // §33 Fix E: the corridor (valley) reach fans out on a steep cross slope so
-                // the walls grade back over a wide run instead of standing as a slot wall.
-                // The bevel (the immediate bank round-off) is left alone - only the valley
-                // footprint dilates. widen is 1 on flat reaches, so this is a no-op there.
-                float corridor = Mathf.Max(0f, corridorMetres) * localValleyWiden;
+                float corridor = Mathf.Max(0f, corridorMetres);
 
                 if (signed >= bevel + corridor) return existingY;
 
@@ -671,7 +1046,10 @@ namespace UniverseCreator.TerrainSystem
             // across its width really is close to symmetric.
             t2 = WarpBasinFraction(t2, worldX, worldZ);
 
-            float frac = WaterBedMath.DepthFraction(profile, t2, shelfFraction, bankExponent);
+            // UC-T08-15: the formation replaces the legacy depth curve; do not evaluate an unused power/profile per texel.
+            float frac = lakeFormation.Family == LakeFormation.Legacy
+                ? WaterBedMath.DepthFraction(profile, t2, shelfFraction, bankExponent) : 0;
+            frac = lakeFormation.Fraction(t2, frac, worldX, worldZ); // UC-T08-15: per-node depth remains the bound for every formation.
             float depth = Mathf.Max(minDepthMetres, localDepth * frac);
 
             float bed = localSurfaceY - depth;
@@ -690,12 +1068,17 @@ namespace UniverseCreator.TerrainSystem
                 float n = WaterBedMath.Ruggedness(worldX, worldZ, ruggednessFeatureMetres,
                                                   ruggednessOctaves, ruggednessPersistence, seed);
 
-                bed += n * ruggednessMetres * fade;
+                bed += n * ruggednessMetres * fade * (lakeFormation.Family == LakeFormation.Legacy ? 1 :
+                    lakeFormation.RoughnessMultiplier * (1 - lakeFormation.Sedimentation * 0.85f));
             }
 
             // The bed must stay under its own water surface however rough it is, or
             // ruggedness pokes islands through the middle of the river.
             bed = Mathf.Min(bed, localSurfaceY - minDepthMetres);
+
+            // UC-T08-15: formation roughness stays inside authored node depths; existing deeper terrain remains untouched below.
+            if (lakeFormation.Family != LakeFormation.Legacy)
+                bed = Mathf.Max(bed, localSurfaceY - Mathf.Max(minDepthMetres, localDepth));
 
             // Deepening only. A bed is a hole, and lifting the ground to meet a
             // shallow bed would fill a valley the body happens to cross.
@@ -731,16 +1114,19 @@ namespace UniverseCreator.TerrainSystem
             float reach = bevel + corridor;
             float u = Mathf.Clamp01(signed / Mathf.Max(0.5f, reach));
 
-            // Smoothstepped rather than linear so the cap releases the terrain gently at
-            // the outer edge. A linear release leaves a visible crease in the hillside
-            // along the corridor boundary, which is the exact artefact this is here to
-            // prevent, just moved further out.
-            float rise = reach * 0.5f * Mathf.SmoothStep(0f, 1f, u);
-            float cap = localSurfaceY + rise;
-
+            // FIX 2026-10-19 - THE STEP AT THE CORRIDOR'S OUTER EDGE.
+            // The old cap rose only to reach*0.5 metres and was then switched OFF at u = 1. Wherever
+            // the real ground stood higher than that, the terrain dropped by the difference in one
+            // texel: a vertical ledge ringing every lake and river - the terraced cliffs. The cap is
+            // now the rate the header promises (half a metre up per metre out) and its INFLUENCE
+            // fades to zero over the outer half of the reach, so the ground eases back to its own
+            // height with no step however high the hillside is.
+            float cap = localSurfaceY + signed * 0.5f;
             if (current <= cap) return current;
 
-            return Mathf.Lerp(current, cap, strength);
+            float release = 1f - Mathf.SmoothStep(0f, 1f, (u - 0.5f) * 2f);   // 1 inside, 0 at the edge
+            float amount = strength * release;
+            return Mathf.Lerp(current, cap, amount);
         }
 
         /// <summary>
@@ -977,8 +1363,18 @@ namespace UniverseCreator.TerrainSystem
 
         public void Clear()
         {
+            lakeFormation = default; // UC-T08-15: retirement cannot carry a former lake profile into river/ocean replacement.
             if (ringPoints != null) ringPoints.Clear();
             if (ringDepths != null) ringDepths.Clear();
+
+            isRiver = false;
+            if (courseWorld != null) courseWorld.Clear();
+            riverBedY = null;
+            riverArc = null;
+            riverHalfWidth = null;
+            riverDepthM = null;
+            riverCurvature = null;
+            riverCurvatureMax = 0f;
 
             islandMask = null;
             islandCols = 0;

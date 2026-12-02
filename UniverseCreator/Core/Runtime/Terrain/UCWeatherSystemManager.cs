@@ -2,8 +2,8 @@
 //  Universe Creator - Procedural Content Generation Toolkit
 //
 //  File:    UCWeatherSystemManager.cs
-//  Purpose: The WeatherSystem child's control surface. Wind is real and shipping;
-//           everything else here is a declared placeholder for a later module.
+//  Purpose: The WeatherSystem child's shared clock, climate, regional weather and
+//           existing runtime wind/lighting/precipitation/material adapters.
 //
 //  WIND IS THE PART THAT WORKS
 //  ---------------------------
@@ -17,20 +17,17 @@
 //  every time the wind direction changed. On the WeatherSystem child it rotates a
 //  child that owns nothing but weather.
 //
-//  WIND AND CLIMATE ARE LIVE; THE REST IS STILL DECLARED
+//  UC-T08-05: SHARED RUNTIME ENVIRONMENT
 //  -----------------------------------------------------
 //  Climate and Season is now read. The ecology layer resolves temperature, the
 //  water balance and the treeline from it through the accessors at the bottom of
 //  this file, so there is one climate reference for the world rather than one per
 //  consumer.
 //
-//  Precipitation, cloud, fog and storms are still named-only: they carry the
-//  ranges and units they will use, and nothing reads them yet. They keep saying
-//  PLACEHOLDER because they are one, and a tooltip that claimed otherwise would
-//  be the lie that costs someone an afternoon. They exist so the module that
-//  implements them has a shape to fill rather than a blank file to invent from -
-//  which is how a later pass ends up with its own parallel weather system that
-//  does not agree with this one about which way the wind is blowing.
+//  Accepted graph fields and the optional pressure lattice resolve local weather.
+//  Lighting consumes cloud/humidity, camera-near emitters consume precipitation,
+//  scoped camera fog consumes visibility, and materials consume wetness. Remaining
+//  unsupported controls stay clearly disabled in the inspector until their task.
 //
 //  THE WHOLE CLOCK IS OWNED HERE  (W-03, W-04)
 //  -------------------------------------------
@@ -62,8 +59,8 @@ using UniverseCreator.Weather;
 namespace UniverseCreator.TerrainSystem
 {
     /// <summary>
-    /// World-level weather control. Wind is live; the remaining sections are
-    /// declared for a later module and are not read by anything yet.
+    /// Owns a world's shared clock, climate and local weather, feeding the existing wind, sky, precipitation and material consumers.
+    /// Unsupported later-task controls are retained with explicit inspector diagnostics.
     /// </summary>
     [ExecuteAlways]
     [AddComponentMenu("Universe Creator/Weather System Manager")]
@@ -111,7 +108,7 @@ namespace UniverseCreator.TerrainSystem
                 // second one that would fight it for the same shader globals.
                 UniverseCreatorObject world = World;
                 Transform search = world != null ? world.transform : transform;
-                wind = search.GetComponentInChildren<UCWindManager>(true);
+                wind = FindOwnedEnvironmentManager<UCWindManager>(search); // UC-T08-05: nested worlds cannot supply this world's wind.
                 return wind;
             }
         }
@@ -119,7 +116,7 @@ namespace UniverseCreator.TerrainSystem
         /// <summary>The world this weather belongs to, or null when loose in a scene.</summary>
         public UniverseCreatorObject World
         {
-            get { return GetComponentInParent<UniverseCreatorObject>(); }
+            get { return GetComponentInParent<UniverseCreatorObject>(true); }
         }
 
         /// <summary>
@@ -140,16 +137,16 @@ namespace UniverseCreator.TerrainSystem
         }
 
         // =====================================================================
-        //  PRECIPITATION  -  NOT IMPLEMENTED
+        //  PRECIPITATION  -  LIVE RATES; ACCUMULATION IS UC-T08-09
         // =====================================================================
 
-        [Header("Precipitation  (declared, not implemented)")]
+        [Header("Precipitation")]
 
-        [Tooltip("PLACEHOLDER. Rain intensity, 0 dry to 1 downpour.")]
+        [Tooltip("UC-T08-05: authored precipitation intensity, zero dry to one at 30 mm/hour. Wet-bulb temperature selects rain or snow.")]
         [Range(0f, 1f)]
         public float rainIntensity;
 
-        [Tooltip("PLACEHOLDER. Snow intensity, 0 clear to 1 blizzard.")]
+        [Tooltip("UC-T08-05: additional authored precipitation intensity; combined rain/snow intensity is clamped to one. The shared wet-bulb classifier selects its phase.")]
         [Range(0f, 1f)]
         public float snowIntensity;
 
@@ -157,12 +154,25 @@ namespace UniverseCreator.TerrainSystem
                  "than rain.")]
         public float snowLineMetres = 1200f;
 
-        [Tooltip("PLACEHOLDER. How wet surfaces read, 0 dry to 1 streaming.")]
+        [Tooltip("Authored minimum surface wetness, zero dry to one streaming. Optional surface storage wets and dries above this floor using the shared clock.")]
         [Range(0f, 1f)]
         public float surfaceWetness;
 
-        [Tooltip("PLACEHOLDER. Seconds a surface takes to dry once precipitation stops.")]
+        [Tooltip("Simulated seconds to dry at the existing reference PET rate when surface storage is enabled. Actual drying follows temperature and solar radiation.")]
         public float dryingSeconds = 90f;
+
+        // =====================================================================
+        //  LIVE WEATHER SIMULATION  (opt-in; default off = authored sky unchanged)
+        // =====================================================================
+
+        [Header("Live Weather Simulation  (opt-in)")]
+
+        [Tooltip("Opt-in. OFF (default): ResolveWeather returns the authored sky " +
+                 "bit-for-bit as before. ON: the authored air is fed through the " +
+                 "WeatherMachine each tick so transitions dwell and ease on the world " +
+                 "clock (no snapping) instead of jumping the instant a value changes. " +
+                 "No existing world changes until this is turned on.")]
+        public bool enableLiveWeatherSim = false;
 
         // =====================================================================
         //  CLOUD AND SKY  -  NOT IMPLEMENTED
@@ -170,7 +180,7 @@ namespace UniverseCreator.TerrainSystem
 
         [Header("Cloud and Sky  (declared, not implemented)")]
 
-        [Tooltip("PLACEHOLDER. Sky coverage, 0 clear to 1 overcast.")]
+        [Tooltip("UC-T08-05: authored low-cloud coverage; accepted graph/regional fields feed the existing atmosphere and sky driver.")]
         [Range(0f, 1f)]
         public float cloudCoverage = 0.35f;
 
@@ -191,11 +201,11 @@ namespace UniverseCreator.TerrainSystem
 
         [Header("Fog and Visibility  (declared, not implemented)")]
 
-        [Tooltip("PLACEHOLDER. Fog density, 0 clear to 1 whiteout.")]
+        [Tooltip("UC-T08-05: normalized fog amount used by the shared weather visibility sample.")]
         [Range(0f, 1f)]
         public float fogDensity;
 
-        [Tooltip("PLACEHOLDER. Metres at which visibility falls to nothing.")]
+        [Tooltip("UC-T08-05: authored visibility ceiling in metres for fog and precipitation; local visibility is reduced by the existing weather model.")]
         public float visibilityMetres = 3000f;
 
         [Tooltip("PLACEHOLDER. Fog pools in low ground rather than filling the world " +
@@ -305,10 +315,7 @@ namespace UniverseCreator.TerrainSystem
         [Range(-180f, 180f)]
         public float longitudeDeg;
 
-        [Tooltip("Centre longitude of the world's time zone, in degrees, positive " +
-                 "east. Set it equal to the longitude above and clock noon is solar " +
-                 "noon, give or take the equation of time. A real time zone is a " +
-                 "multiple of 15.")]
+        [Tooltip("Civil display timezone meridian, degrees east (15 degrees per hour). UC-T08-10: changing this label does not move the sun; Clock Reference Meridian defines the retained instant's epoch.")]
         [Range(-180f, 180f)]
         public float standardMeridianDeg;
 
@@ -423,14 +430,14 @@ namespace UniverseCreator.TerrainSystem
 
         /// <summary>
         /// True while the one clock is actually advancing: enabled, not paused, and a
-        /// positive time scale. The single owner of that predicate - Update gates on it
+        /// finite positive time scale within the supported calendar. The single owner of that predicate - Update gates on it
         /// so the manager cannot disagree with itself, and the edit-mode driver reads it
         /// to decide whether the Scene view needs pumping rather than duplicating the
         /// pause-and-scale test where the two could drift apart.
         /// </summary>
         public bool ClockIsRunning
         {
-            get { return isActiveAndEnabled && !pauseTime && timeScale > 0f; }
+            get { return isActiveAndEnabled && !pauseTime && timeScale > 0f && !float.IsInfinity(timeScale) && AbsoluteSeconds < MaximumWorldInstantSeconds; } // UC-T08-02: invalid rate or calendar exhaustion cannot poison consumers.
         }
 
         /// <summary>
@@ -439,11 +446,16 @@ namespace UniverseCreator.TerrainSystem
         /// plus however long the session has been open. Two calls with the same
         /// arguments, any number of frames apart, leave an identical clock. (W-03)
         /// </summary>
+        /// <param name="dayOfYear">Authored start day, clamped to 1…365 in model year 1.</param>
+        /// <param name="hourOfDay">Finite civil hour, wrapped to 0…24; use SetCalendarTime to retain a later year.</param>
+        /// <exception cref="System.ArgumentOutOfRangeException">The hour is nonfinite; no state changes.</exception>
         public void SetTime(int dayOfYear, float hourOfDay)
         {
+            if (float.IsNaN(hourOfDay) || float.IsInfinity(hourOfDay)) throw new System.ArgumentOutOfRangeException(nameof(hourOfDay)); // UC-T08-02: validate before touching serialized time.
             startDayOfYear = Mathf.Clamp(dayOfYear, 1, (int)AtmoConstants.DaysPerCalendarYear);
-            startHourOfDay = Mathf.Repeat(hourOfDay, ClockState.HoursPerDay);
+            startHourOfDay = (float)(((double)hourOfDay % ClockState.HoursPerDay + ClockState.HoursPerDay) % ClockState.HoursPerDay);
             elapsedSimSeconds = 0.0;
+            NotifyClockSeek(); // UC-T08-02: a time seek cannot retain a smoother/cache from the previous instant.
         }
 
         /// <summary>
@@ -456,16 +468,12 @@ namespace UniverseCreator.TerrainSystem
         /// year, which is the whole reason the accumulator is one monotone double
         /// rather than a set of wrapping counters. (W-03)
         /// </summary>
+        /// <param name="simSeconds">Finite signed simulated seconds; advances saturate at the model calendar's first/last instant.</param>
+        /// <exception cref="System.ArgumentOutOfRangeException">The increment is nonfinite; no state changes.</exception>
         public void Advance(double simSeconds)
         {
-            elapsedSimSeconds += simSeconds;
-
-            // Guard against running the clock behind its own authored start, where
-            // the date arithmetic would go negative and the year would count down.
-            double floor = -((startDayOfYear - 1) * (double)ClockState.SecondsPerDay +
-                             startHourOfDay * (double)ClockState.SecondsPerHour);
-
-            if (elapsedSimSeconds < floor) elapsedSimSeconds = floor;
+            if (double.IsNaN(simSeconds) || double.IsInfinity(simSeconds)) throw new System.ArgumentOutOfRangeException(nameof(simSeconds));
+            AdvanceClockCore(simSeconds); NotifyClockSeek(); // UC-T08-02: explicit seek and regular ticks share one compensated accumulator.
         }
 
         /// <summary>
@@ -482,29 +490,38 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         public ClockState ResolveClock()
         {
+            CaptureClockReference(); // UC-T08-10: legacy reference is captured once; civil label edits never rotate the sky.
+            return ResolveClockAtGeography(latitudeDeg, longitudeDeg);
+        }
+
+        private ClockState ResolveClockAtGeography(float latitudeDeg, float longitudeDeg)
+        {
+            if (!ClimateBaselineProduct.Finite(latitudeDeg) || !ClimateBaselineProduct.Finite(longitudeDeg) || !ClimateBaselineProduct.Finite(clockReferenceMeridianDeg))
+                throw new System.ArgumentOutOfRangeException(nameof(latitudeDeg)); // UC-T08-10: script-driven invalid geography cannot publish nonfinite astronomy.
             int year = Year;
             int day = DayOfYear;
             float secondsOfDay = SecondsOfDay;
 
-            float winterPhase01 = ClockMath.WinterPhase01(day);
+            float winterPhase01 = ClockMath.WinterPhase01(day, secondsOfDay); // UC midday repair: seasons advance on the same sub-day clock as both bodies.
             float declinationDeg =
                 ClockMath.DeclinationDegFromWinterPhase01(winterPhase01, axialTiltDeg);
 
-            float eotMin = ClockMath.EquationOfTimeMinutes(day);
+            float eotMin = ClockMath.EquationOfTimeMinutes(day, secondsOfDay);
             float hourAngleDeg = ClockMath.SolarHourAngleDeg(
-                secondsOfDay, longitudeDeg, eotMin, standardMeridianDeg);
+                secondsOfDay, longitudeDeg, eotMin, clockReferenceMeridianDeg);
 
             float elevationDeg = ClockMath.ElevationDeg(latitudeDeg, declinationDeg, hourAngleDeg);
             float azimuthDeg = ClockMath.AzimuthDeg(
                 latitudeDeg, declinationDeg, hourAngleDeg, elevationDeg);
 
-            float lunarPhase01 = ClockMath.LunarPhase01(day, year);
+            // UC Scene/Play: lunar geometry advances with the same saved sub-day clock as the sun.
+            float lunarPhase01 = ClockMath.LunarPhase01(day, year, AtmoConstants.LunarEpochAbsoluteDay, secondsOfDay);
 
             // W-07. The moon is placed the same way the sun above it was: a
             // declination and an hour angle, fed to the same two functions. Its hour
             // angle is derived FROM the sun's, so the longitude and equation-of-time
             // corrections already in that number are inherited rather than restated.
-            float lunarEclipticLatDeg = ClockMath.LunarEclipticLatitudeDeg(day, year);
+            float lunarEclipticLatDeg = ClockMath.LunarEclipticLatitudeDeg(day, year, secondsOfDay);
 
             float lunarDeclinationDeg = ClockMath.LunarDeclinationDeg(
                 winterPhase01, lunarPhase01, lunarEclipticLatDeg, axialTiltDeg);
@@ -527,7 +544,7 @@ namespace UniverseCreator.TerrainSystem
                 azimuthDeg,
                 declinationDeg,
                 hourAngleDeg,
-                ClockMath.SolarNoonHour(longitudeDeg, eotMin, standardMeridianDeg),
+                ClockMath.SolarNoonHour(longitudeDeg, eotMin, clockReferenceMeridianDeg),
                 ClockMath.DayLengthHours(latitudeDeg, declinationDeg),
                 eotMin,
                 lunarPhase01,
@@ -573,13 +590,30 @@ namespace UniverseCreator.TerrainSystem
         /// world root rather than the transform's own children, so a lighting or
         /// vegetation manager sitting in a sibling child still finds it.
         /// </summary>
+        /// <param name="context">Member of the target UC world, including inactive objects; null has no owner.</param>
+        /// <returns>The existing weather manager in that world's own hierarchy, or null without one; nested worlds are excluded.</returns>
         public static UCWeatherSystemManager FindForWorld(Transform context)
         {
             if (context == null) return null;
 
-            UniverseCreatorObject world = context.GetComponentInParent<UniverseCreatorObject>();
+            UniverseCreatorObject world = context.GetComponentInParent<UniverseCreatorObject>(true);
             Transform search = world != null ? world.transform : context;
-            return search.GetComponentInChildren<UCWeatherSystemManager>(true);
+            return FindOwnedEnvironmentManager<UCWeatherSystemManager>(search);
+        }
+
+        // UC-T08-05: reuse the existing lookup for weather and wind, without allocating a candidates array or crossing a nested world.
+        internal static T FindOwnedEnvironmentManager<T>(Transform scope) where T : Component // UC-T08-12: renderer histories reuse the same nested-world-safe owner discovery.
+        {
+            T direct = scope.GetComponent<T>();
+            if (direct != null) return direct;
+            for (int i = 0; i < scope.childCount; i++)
+            {
+                Transform child = scope.GetChild(i);
+                if (child.GetComponent<UniverseCreatorObject>() != null) continue;
+                T found = FindOwnedEnvironmentManager<T>(child);
+                if (found != null) return found;
+            }
+            return null;
         }
 
         /// <summary>
@@ -760,7 +794,7 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         public float seasonPhase
         {
-            get { return ClockMath.WinterPhase01(DayOfYear); }
+            get { return ClockMath.WinterPhase01(DayOfYear, SecondsOfDay); }
         }
 
         [Tooltip("Degrees Celsius. Half the swing between the coldest and warmest " +
@@ -810,12 +844,23 @@ namespace UniverseCreator.TerrainSystem
 
         private void OnEnable()
         {
+            ValidateClockInstant(); // UC-T08-02: old serialized clock state is normalized once before any live consumer resolves it.
+            CaptureClockReference(); // UC-T08-10: retain old local-reference astronomy before taking the authoring signature.
+            var ownWorld = World;
+            if (wind != null && !ReferenceEquals(wind.GetComponentInParent<UniverseCreatorObject>(true), ownWorld)) wind = null;
+            BindEnvironmentGraph(ownWorld != null ? ownWorld.GetComponent<UCWorldGraphBindings>() : null); // UC-T08-05: a nested world never adopts an outer world's bindings.
             ApplyWindEnabled();
+            RegisterEnvironmentRendering(); // UC-T08-05: camera-local shader/fog state is scoped to this existing weather owner.
+            cachedClimateAuthoring = CaptureClimateAuthoring(); hasClimateAuthoring = true;
         }
 
+        private void OnDisable()
+        { UnregisterEnvironmentRendering(); WindOrNull?.ClearRuntimeWeatherWind(); _weatherMachineReady = false; ResetRegionalSampling(); ResetSurfaceStores(); } // UC-T08-06/09: retire transient endpoints/stores with the view bindings.
+
+        private void OnDestroy() => UnregisterEnvironmentRendering(); // UC-T08-08: idempotent camera/native retirement also covers disabled owners.
+
         /// <summary>
-        /// Advances the one clock. This is the only place in the toolkit where time
-        /// moves. (W-03)
+        /// Drives the shared clock in Play mode; the existing editor driver supplies edit-mode elapsed time.
         ///
         /// Runs in edit mode as well as play mode, which is what lets an author
         /// watch a day pass without entering play. The scene is not marked dirty by
@@ -824,19 +869,34 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         private void Update()
         {
-            if (!ClockIsRunning) return;
+            RetireInactivePrecipitation(); // UC-T08-08: disabled/destroyed cameras cannot retain obsolete native emission.
+            // UC-T08-15: the existing editor driver supplies monotonic real elapsed time outside Play mode.
+            // ExecuteAlways updates may be irregular; they must not advance the same instant a second time.
+            if (Application.isPlaying) StepEnvironmentClock(Time.deltaTime);
+            else RefreshWeatherWind();
+        }
 
-            float delta = Application.isPlaying ? Time.deltaTime : Time.unscaledDeltaTime;
-            if (delta <= 0f) return;
+        /// <summary>Steps the shared clock and its existing live consumers from one real-time driver.</summary>
+        /// <param name="realSeconds">Finite nonnegative elapsed real seconds; pause and timeScale retain their clock contracts.</param>
+        /// <remarks>Main thread. Play mode and the editor driver call this separately; no terrain or placement generation is scheduled.</remarks>
+        internal void StepEnvironmentClock(double realSeconds)
+        {
+            bool wasRunning = ClockIsRunning;
+            TickWorldClock(realSeconds); // UC-T08-02: one validated, compensated time path for regular stepping and deterministic fixtures.
+            if (!wasRunning || realSeconds == 0) { RefreshWeatherWind(); return; }
 
-            elapsedSimSeconds += (double)delta * timeScale;
+            // Opt-in live sky: ease the authored weather on the world clock. Off by
+            // default, so an existing world's ResolveWeather is untouched. One tick, one
+            // owned machine, no per-frame allocation.
+            if (enableLiveWeatherSim) TickLiveWeather(AbsoluteSeconds); // UC-T08-06: the smoother receives the authoritative double instant.
+            RefreshWeatherWind();
 
             // Vegetation caches the resolved season. Without this the standing
             // forest would hold whatever season it was built in while the sky moved
             // on, which reads as a bug in the phenology rather than in the clock.
             if (SeasonMovedEnoughToInvalidate())
             {
-                UCVegetationSystemManager.InvalidateForWorld(transform);
+                UCVegetationSystemManager.ForWorld(transform)?.MarkAppearanceDirty(); // UC-T08-04: a new day refreshes appearance without invalidating stable placement.
             }
         }
 
@@ -862,10 +922,14 @@ namespace UniverseCreator.TerrainSystem
         private void OnValidate()
         {
             snowLineMetres = Mathf.Max(0f, snowLineMetres);
-            dryingSeconds = Mathf.Max(0f, dryingSeconds);
+            dryingSeconds = ClimateBaselineProduct.Finite(dryingSeconds) ? Mathf.Clamp(dryingSeconds, 1, 86400) : 90;
+            surfaceExposure01 = ClimateBaselineProduct.Finite(surfaceExposure01) ? Mathf.Clamp01(surfaceExposure01) : 1;
+            ResetSurfaceStores(); // UC-T08-09: changed saved surface controls start a coherent new local history.
             cloudBaseMetres = Mathf.Max(0f, cloudBaseMetres);
             cloudThicknessMetres = Mathf.Max(0f, cloudThicknessMetres);
             visibilityMetres = Mathf.Max(1f, visibilityMetres);
+            regionalSampleIntervalSeconds = float.IsNaN(regionalSampleIntervalSeconds) || float.IsInfinity(regionalSampleIntervalSeconds) ? 300 : Mathf.Clamp(regionalSampleIntervalSeconds, 1, 3600);
+            regionalSampleSpacingMetres = float.IsNaN(regionalSampleSpacingMetres) || float.IsInfinity(regionalSampleSpacingMetres) ? 10000 : Mathf.Clamp(regionalSampleSpacingMetres, 100, 100000);
             groundFogHeightMetres = Mathf.Max(0f, groundFogHeightMetres);
             stormIntervalMinutes = Mathf.Max(0.1f, stormIntervalMinutes);
             stormDurationMinutes = Mathf.Max(0.1f, stormDurationMinutes);
@@ -880,11 +944,15 @@ namespace UniverseCreator.TerrainSystem
             latitudeSpanDeg = Mathf.Clamp(latitudeSpanDeg, 0f, 180f);
             longitudeDeg = Mathf.Clamp(longitudeDeg, -180f, 180f);
             standardMeridianDeg = Mathf.Clamp(standardMeridianDeg, -180f, 180f);
+            clockReferenceMeridianDeg = ClimateBaselineProduct.Finite(clockReferenceMeridianDeg) ? Mathf.Clamp(clockReferenceMeridianDeg, -180, 180) : 0;
+            longitudeSpanDeg = ClimateBaselineProduct.Finite(longitudeSpanDeg) ? Mathf.Clamp(longitudeSpanDeg, 0, 360) : 0;
+            CaptureClockReference(); // UC-T08-10: one additive serialized migration, with display thereafter independent.
             axialTiltDeg = Mathf.Clamp(axialTiltDeg, 0f, 90f);
             northBearingDeg = Mathf.Repeat(northBearingDeg, AtmoConstants.DegreesPerCircle);
-            timeScale = Mathf.Max(0f, timeScale);
+            timeScale = float.IsNaN(timeScale) || float.IsInfinity(timeScale) ? 0f : Mathf.Max(0f, timeScale); // UC-T08-02: invalid serialized rates stop the clock until corrected.
             startDayOfYear = Mathf.Clamp(startDayOfYear, 1, (int)AtmoConstants.DaysPerCalendarYear);
             startHourOfDay = Mathf.Clamp(startHourOfDay, 0f, ClockState.HoursPerDay);
+            ValidateClockInstant();
 
             // A negative swing would put the warmest month below the coldest and
             // invert every seasonal term downstream of it.
@@ -894,12 +962,13 @@ namespace UniverseCreator.TerrainSystem
 
             if (isActiveAndEnabled) ApplyWindEnabled();
 
-            // Vegetation resolves this world's temperature, lapse rate, rainfall
-            // and season from here and then caches the answer. OnValidate is the
-            // only signal that any of them moved, so it is where the cache is
-            // dropped - otherwise a lapse rate edited here would leave the treeline
-            // where the old one put it.
-            UCVegetationSystemManager.InvalidateForWorld(transform);
+            // UC-T08-04/05: only authored long-term climate/geography changes invalidate placement.
+            var currentClimate = CaptureClimateAuthoring();
+            bool climateChanged = !hasClimateAuthoring || !currentClimate.Equals(cachedClimateAuthoring);
+            cachedClimateAuthoring = currentClimate; hasClimateAuthoring = true;
+            _weatherMachineReady = false; _weatherMachine = null;
+            if (climateChanged) UCVegetationSystemManager.InvalidateForWorld(transform);
+            else UCVegetationSystemManager.ForWorld(transform)?.MarkAppearanceDirty();
         }
 
         /// <summary>
@@ -952,7 +1021,7 @@ namespace UniverseCreator.TerrainSystem
         /// <summary>degC. Annual mean at this altitude, cooled by the authored lapse rate. (L-04)</summary>
         public float MeanTempAtAltitudeC(float altitudeMetres)
         {
-            return EcoMath.LapseAdjustedTempC(temperatureCelsius, altitudeMetres, lapseRatePerKm);
+            return EcoMath.LapseAdjustedTempC(temperatureCelsius + BaselineTemperatureBiasC, altitudeMetres, lapseRatePerKm); // UC-T05-04: early baseline only, never live weather.
         }
 
         /// <summary>
@@ -1008,7 +1077,7 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         public float PrecipitationMmPerDay(float phase)
         {
-            float dailyMean = annualPrecipitationMm / EcoConstants.DaysPerTropicalYear;
+            float dailyMean = ResolvedAnnualPrecipitationMm / EcoConstants.DaysPerTropicalYear; // UC-T05-04: one accepted climate baseline for all consumers.
             float weight = 1f + precipitationSeasonality * Mathf.Cos((phase - wettestSeasonPhase) * Tau);
             return weight > 0f ? dailyMean * weight : 0f;
         }
@@ -1046,7 +1115,7 @@ namespace UniverseCreator.TerrainSystem
         public ClimateRequest BuildClimateRequest(float altitudeMetres)
         {
             ClimateRequest r = ClimateRequest.Default(latitudeDeg, altitudeMetres,
-                                                      annualPrecipitationMm,
+                                                      ResolvedAnnualPrecipitationMm,
                                                       EcoConstants.GddBaseTemperateC);
 
             r.distanceToCoastM =

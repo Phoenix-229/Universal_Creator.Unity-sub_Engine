@@ -14,6 +14,9 @@ namespace UniverseCreator.Nodes.Modifiers
         public override NodeCategory Category { get { return NodeCategory.Modifier; } }
         public override string Tooltip { get { return "Flip the field: 1 - v. Valleys become ridges."; } }
 
+        /// <inheritdoc />
+        protected override int RequiredMargin(TileData tile) => 0;
+
         protected override void Modify(Matrix m, TileData tile, StopToken stop)
         {
             for (int z = 0; z < m.rect.size.z; z++)

@@ -215,5 +215,29 @@ namespace UniverseCreator.Ecology
         /// </remarks>
         [MarshalAs(UnmanagedType.U1)]
         public bool hasWaterInRange;
+
+        /// <summary>UC-T06-04: validates this worker-owned habitat record without allocating or changing its memory layout.</summary>
+        /// <returns>False for nonfinite coordinates or numeric channels, invalid biome indices, or negative physical quantities; true for the documented finite fallback values.</returns>
+        /// <remarks>Units follow each field above. Unclassified biome and flat-ground aspect retain their negative sentinels. This does not certify that an estimated soil or salinity channel was measured.</remarks>
+        public bool IsValidForHabitat()
+        {
+            return Finite(worldPos.x) && Finite(worldPos.y) && Finite(worldPos.z) &&
+                Finite(normal.x) && Finite(normal.y) && Finite(normal.z) &&
+                Finite(altitudeM) && Finite(slopeDeg) && slopeDeg >= 0 && slopeDeg <= 90 &&
+                Finite(aspectDeg) && Finite(curvature) && Finite(latitudeDeg) &&
+                Finite(meanAnnualTempC) && Finite(warmestMonthTempC) && Finite(coldestMonthTempC) &&
+                Fraction(frostFreeFraction) && Nonnegative(gdd) && Nonnegative(annualPrecipMm) &&
+                Nonnegative(petMm) && Nonnegative(aridity) && Fraction(soilMoisture) && Finite(twi) &&
+                Nonnegative(waterTableDepthM) && Nonnegative(distanceToWaterM) && Nonnegative(submergedDepthM) &&
+                Fraction(saltFraction) && Nonnegative(soilDepthM) && Fraction(soilFertility) && Fraction(rockiness) &&
+                Fraction(windExposure) && Nonnegative(snowLoadKgPerM2) && Nonnegative(fireReturnYears) &&
+                Fraction(browsePressure) && Fraction(subcanopyLightFraction) && Fraction(canopyLightFraction) &&
+                Fraction(floorLightFraction) && Nonnegative(canopyLai) && Fraction(biomeBlend) &&
+                biomeIndex >= -1 && biomeIndex < WhittakerBiome.Count && biomeIndexAlt >= -1 && biomeIndexAlt < WhittakerBiome.Count;
+        }
+
+        private static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+        private static bool Nonnegative(float value) => Finite(value) && value >= 0;
+        private static bool Fraction(float value) => Nonnegative(value) && value <= 1;
     }
 }

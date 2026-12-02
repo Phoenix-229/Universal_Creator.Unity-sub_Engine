@@ -237,10 +237,44 @@ $log = Get-Content -LiteralPath $LogFile
 
 $csErrors = @($log | Where-Object { $_ -match 'error CS[0-9]{4}' })
 if ($csErrors.Count -gt 0) {
-    Bad "COMPILE ERROR - $($csErrors.Count) C# error line(s). The test never ran."
+    # WHICH ASSET IS BROKEN MATTERS MORE THAN HOW MANY ERRORS THERE ARE.
+    # Unity compiles the whole project, so ONE broken script anywhere stops this
+    # test from running at all. Reported as a flat list, that reads as "Universe
+    # Creator does not compile" even when every error is in an unrelated asset -
+    # and the reader then spends their time on the wrong folder. So the lines are
+    # split by whose file they are in before anything is said about the cause.
+    $ours   = @($csErrors | Where-Object { $_ -match 'Assets[\\/]UniverseCreator[\\/]' })
+    $theirs = @($csErrors | Where-Object { $_ -notmatch 'Assets[\\/]UniverseCreator[\\/]' })
+
+    if ($ours.Count -eq 0) {
+        Bad "COMPILE ERROR - but NOT in Universe Creator. The test never ran."
+        Say ''
+        Say '    Every C# error is in another script in this project. Unity compiles'
+        Say '    everything together, so one broken file anywhere stops this test.'
+        Say '    Nothing here points at Universe Creator.'
+        Say ''
+        $theirs | Select-Object -First 20 | ForEach-Object { Say "    $_" }
+        if ($theirs.Count -gt 20) { Say "    ... and $($theirs.Count - 20) more (see the log)" }
+        Say ''
+        Say '    Fix those scripts (or remove them) and run this again.'
+        Say ''
+        Say "Log: $LogFile"
+        exit 2
+    }
+
+    Bad "COMPILE ERROR - $($ours.Count) in Universe Creator, $($theirs.Count) elsewhere. The test never ran."
     Say ''
-    $csErrors | Select-Object -First 20 | ForEach-Object { Say "    $_" }
-    if ($csErrors.Count -gt 20) { Say "    ... and $($csErrors.Count - 20) more (see the log)" }
+    Say '    In Universe Creator:'
+    $ours | Select-Object -First 20 | ForEach-Object { Say "    $_" }
+    if ($ours.Count -gt 20) { Say "    ... and $($ours.Count - 20) more (see the log)" }
+
+    if ($theirs.Count -gt 0) {
+        Say ''
+        Say '    In other assets (listed so they are not mistaken for ours):'
+        $theirs | Select-Object -First 10 | ForEach-Object { Say "    $_" }
+        if ($theirs.Count -gt 10) { Say "    ... and $($theirs.Count - 10) more (see the log)" }
+    }
+
     Say ''
     Say 'What this usually means:'
     Say '  - Another asset in the project declares a type this package also uses.'

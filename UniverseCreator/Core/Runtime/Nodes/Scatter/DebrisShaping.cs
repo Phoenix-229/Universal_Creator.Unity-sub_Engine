@@ -157,6 +157,10 @@ namespace UniverseCreator.Nodes.Scatter
 
                 // ---- how it lies ---------------------------------------------
                 inst.rotation = Orient(height, in inst, in form, hx, hz, thin);
+                // UC-T06-07: deposit shaping owns its resting tilt; final contact must not apply the slope twice.
+                inst.ground = new TerrainSystem.ScatterGroundBinding(0f, 0f, inst.rotation,
+                    ScatterNodeBase.SampleNormal(height, inst.position.x, inst.position.z), form.normalAlignment);
+                inst.ground.usesPrototypeAlignment = false;
 
                 // ---- how deep it sits ----------------------------------------
                 // Straight down, scaled by the piece's own height so a large block

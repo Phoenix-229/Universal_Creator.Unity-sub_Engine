@@ -78,6 +78,7 @@ float4 _UCSnowParams;
 // z = humidity 0..1
 // w = 1 when the weather manager is present, 0 when it is not
 float4 _UCWetParams;
+float4 _UCSurfaceSnow; // UC-T08-09: sampled cover and opt-in live flag, restored per camera.
 
 // -----------------------------------------------------------------------------
 //  Season
@@ -288,6 +289,7 @@ half UCCureAlongBlade(half demand, half heightFrac, half gradient)
 /// disagree at exactly the altitude a player is most likely to be standing.
 float UCSnowCoverAtAltitude(float altitudeMetres)
 {
+    if (_UCSurfaceSnow.y > 0.5) return saturate(_UCSurfaceSnow.x);
     float band = max(1.0, _UCSnowParams.y);
 
     float above = altitudeMetres - _UCSnowParams.x;

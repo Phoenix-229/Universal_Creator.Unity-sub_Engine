@@ -171,11 +171,29 @@ namespace UniverseCreator.TerrainSystem
         public int CaptureDifference(float[,] edited, float[,] generated,
                                      Bounds chunkWorldBounds, float metresPerSample,
                                      float threshold = 1e-5f)
-        {
-            if (edited == null || generated == null || metresPerSample <= 0f) return 0;
+            => CaptureDifference(edited, null, generated, chunkWorldBounds, metresPerSample, threshold, null);
 
-            int resZ = Mathf.Min(edited.GetLength(0), generated.GetLength(0));
-            int resX = Mathf.Min(edited.GetLength(1), generated.GetLength(1));
+#if UNITY_EDITOR
+        // UC-T09-04: stage changes against a copy so cancelling expansion cannot change the authored layer.
+        internal TerrainOverrideLayer CopyForExpansion() => new TerrainOverrideLayer
+        {
+            deltas = new Dictionary<SampleKey, float>(deltas),
+            recordedMetresPerSample = recordedMetresPerSample
+        };
+
+        // A Unity brush can update the same shared sample in both adjoining chunks.
+        internal int CaptureExpansionDifference(float[,] edited, float[] saved, float[,] baseline,
+            Bounds bounds, float spacing, HashSet<SampleKey> capturedEdges) =>
+            CaptureDifference(edited, saved, baseline, bounds, spacing, 1e-5f, capturedEdges);
+#endif
+
+        private int CaptureDifference(float[,] edited, float[] saved, float[,] generated,
+            Bounds chunkWorldBounds, float metresPerSample, float threshold, HashSet<SampleKey> capturedEdges)
+        {
+            if (generated == null || metresPerSample <= 0f || (edited == null && saved == null)) return 0;
+
+            int resZ = edited == null ? generated.GetLength(0) : Mathf.Min(edited.GetLength(0), generated.GetLength(0));
+            int resX = edited == null ? generated.GetLength(1) : Mathf.Min(edited.GetLength(1), generated.GetLength(1));
 
             if (recordedMetresPerSample <= 0f) recordedMetresPerSample = metresPerSample;
 
@@ -187,7 +205,7 @@ namespace UniverseCreator.TerrainSystem
             {
                 for (int x = 0; x < resX; x++)
                 {
-                    float delta = edited[z, x] - generated[z, x];
+                    float delta = (edited != null ? edited[z, x] : saved[z * resX + x]) - generated[z, x];
 
                     // Threshold rejects float noise from the round-trip through
                     // TerrainData, which would otherwise record the entire chunk.
@@ -198,6 +216,12 @@ namespace UniverseCreator.TerrainSystem
                     // only what the user added since - assigning it would throw away
                     // every earlier stroke at this sample.
                     SampleKey key = new SampleKey(originX + x, originZ + z);
+                    if (capturedEdges != null)
+                    {
+                        float scale = metresPerSample / recordedMetresPerSample;
+                        key = new SampleKey(Mathf.RoundToInt(key.x * scale), Mathf.RoundToInt(key.z * scale));
+                        if ((x == 0 || z == 0 || x == resX - 1 || z == resZ - 1) && !capturedEdges.Add(key)) continue;
+                    }
 
                     float existing;
                     if (deltas.TryGetValue(key, out existing)) deltas[key] = existing + delta;

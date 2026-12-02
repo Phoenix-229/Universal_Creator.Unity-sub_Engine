@@ -363,15 +363,36 @@ Shader "UniverseCreator/WindDetail"
 
                 // Tip first. positionWS.w is 0 at the root and 1 at the tip.
                 half cure = UCCureAlongBlade(cureDemand, half(IN.positionWS.w), _DryGradient);
-                albedo.rgb = lerp(albedo.rgb, albedo.rgb * _DryColor.rgb, cure);
 
 #ifdef _SEASONTINT_ON
+                // Curing is a PIGMENT change, not a dimming. A sward going over to
+                // straw - including the extra cure the altitude term above adds as
+                // the ground climbs - replaces its chlorophyll with the pale
+                // carotenoid residue; it does not merely lose light. Multiplying the
+                // green albedo by the straw _DryColor only ever darkens it toward
+                // dirty green, which is the "grass reads yellow / dried-out up the
+                // hill" bug: the hill raises cure, and a darken is all a multiply can
+                // do. So the cure is REPIGMENTED toward _DryColor through the same
+                // single owner the season tint uses just below - one green->gold
+                // operator, never two - and UCRepigment keeps the blade's own value,
+                // so a cured sward reads as pale gold rather than muddy green.
+                albedo.rgb = UCRepigment(albedo.rgb, _DryColor.rgb, cure);
+
                 // Then the world's position in the year, on top of it. Repigment
                 // rather than multiply: a multiply cannot turn green straw amber,
                 // it can only darken it. See UCRepigment in UC_Season.hlsl.
                 half3 tint = UCSeasonTint(_SpringColor.rgb, _SummerColor.rgb,
                                           _AutumnColor.rgb, _WinterColor.rgb);
                 albedo.rgb = UCRepigment(albedo.rgb, tint, _SeasonTintStrength);
+#else
+                // Season off: only the authored _DryBlend baseline cures - the
+                // altitude term above is season-gated, so nothing height-driven
+                // reaches here - and it stays the cheap multiply it always was. No
+                // HSV cost on a mid-range phone for a material with the tint off (the
+                // case the perf floor needs kept cheap), and a sward authored before
+                // this fix does not shift: a static authored strawiness has no
+                // green->gold climb to show, so the darken is the shipped behaviour.
+                albedo.rgb = lerp(albedo.rgb, albedo.rgb * _DryColor.rgb, cure);
 #endif
 
                 half3 normalWS = normalize(IN.normalWS);

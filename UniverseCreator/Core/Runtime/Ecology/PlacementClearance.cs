@@ -81,8 +81,14 @@ namespace UniverseCreator.Ecology
         /// here because the settings-level avoidWater switch has to be able to
         /// override a species that would otherwise be admitted.
         /// </summary>
+        /// <param name="eco">Species habitat envelope; null has no aquatic depth band.</param>
+        /// <param name="site">Finite sampled environment with depth/distance in metres.</param>
+        /// <param name="avoidWater">Shared land-water exclusion switch.</param>
+        /// <param name="clearanceM">Finite nonnegative dry shore clearance in metres.</param>
+        /// <param name="aquaticProducer">UC-T06-11: an explicit aquatic consumer bypasses only the land-water switch, retaining species depth limits.</param>
+        /// <returns>True when the species and consumer water rules admit this site; false otherwise.</returns>
         public static bool WaterAdmits(EcoEnvelope eco, in EnvironmentSample site,
-                                        bool avoidWater, float clearanceM)
+                                        bool avoidWater, float clearanceM, bool aquaticProducer = false)
         {
             bool aquatic = eco != null && eco.submergedDepthRangeM.y > 0f;
 
@@ -93,7 +99,7 @@ namespace UniverseCreator.Ecology
                 // aquatic one out if the whole feature is off.
                 if (!aquatic) return false;
 
-                return !avoidWater
+                return (!avoidWater || aquaticProducer) // UC-T06-11: global land exclusion must not erase the explicit underwater producer.
                     && site.submergedDepthM >= eco.submergedDepthRangeM.x
                     && site.submergedDepthM <= eco.submergedDepthRangeM.y;
             }

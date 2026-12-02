@@ -43,7 +43,7 @@ namespace UniverseCreator.Nodes.Modifiers
     /// the outcrop per pixel, and stands hard beds out while soft beds recede.
     /// </summary>
     [System.Serializable]
-    public class LithologyErosionNode : ModifierNode
+    public class LithologyErosionNode : ModifierNode, IPreparedGraphInputHash, ILithologySnapshotInput
     {
         public override string NodeName { get { return "Lithology Erosion"; } }
         public override NodeCategory Category { get { return NodeCategory.Modifier; } }
@@ -56,6 +56,18 @@ namespace UniverseCreator.Nodes.Modifiers
         [Tooltip("The stratigraphic column that decides what rock is exposed where. Without one " +
                  "assigned, the node is a pass-through.")]
         public LithologyProfile profile;
+        [System.NonSerialized] private ulong preparedProfileHash;
+        [System.NonSerialized] private LithologyProfile capturedProfile;
+        [System.NonSerialized] private bool hasCapturedProfile;
+        LithologyProfile ILithologySnapshotInput.SourceProfile { get { return profile; } }
+        LithologyProfile ILithologySnapshotInput.CapturedProfile { get { return hasCapturedProfile ? capturedProfile : profile; } }
+        void ILithologySnapshotInput.BindCapturedProfile(LithologyProfile value) { capturedProfile = value; hasCapturedProfile = true; }
+
+        /// <summary>UC-T01-07: fingerprints every copied column/structure value on the main thread before a bake.</summary>
+        public override void PrepareMainThread() { base.PrepareMainThread(); preparedProfileHash = PreparedLithologyInputs.Fingerprint(((ILithologySnapshotInput)this).CapturedProfile); }
+        /// <summary>Returns the prepared column fingerprint; absence has a distinct nonzero hash.</summary>
+        /// <remarks>Call after PrepareMainThread. No Unity API is accessed here.</remarks>
+        public ulong GetPreparedInputHash() { return preparedProfileHash; }
 
         [Tooltip("World seed feeding the structural model's fault set, so the pattern matches the " +
                  "rest of the world's geology.")]
@@ -77,8 +89,9 @@ namespace UniverseCreator.Nodes.Modifiers
 
         protected override void Modify(Matrix m, TileData tile, StopToken stop)
         {
+            LithologyProfile inputProfile = ((ILithologySnapshotInput)this).CapturedProfile;
             // Opt-in gate: off, unassigned, or an empty column - hand the height back untouched.
-            if (strength <= 0f || profile == null || profile.UnitCount == 0) return;
+            if (strength <= 0f || ReferenceEquals(inputProfile, null) || inputProfile.UnitCount == 0) return; // UC-T01-06: worker-safe identity.
 
             int resX = m.rect.size.x;
             int resZ = m.rect.size.z;
@@ -99,8 +112,8 @@ namespace UniverseCreator.Nodes.Modifiers
                 {
                     int i = z * resX + x;
                     Vector3 w = m.PixelToWorld(x, z);
-                    LithoSample s = OutcropResolver.Resolve(profile, w.x, w.z, w.y, seed, contactBlendM);
-                    float k = SampleErodibility(profile, s);
+                    LithoSample s = OutcropResolver.Resolve(inputProfile, w.x, w.z, w.y, seed, contactBlendM);
+                    float k = SampleErodibility(inputProfile, s);
                     klsu[i] = k;
                     meanKlsu += k;
                 }

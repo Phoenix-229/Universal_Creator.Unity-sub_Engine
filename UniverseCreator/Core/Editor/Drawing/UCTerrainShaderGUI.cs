@@ -57,7 +57,8 @@ namespace UniverseCreator.Editor.Drawing
                 { "_EnableMud",        "_UC_MUD_ON"        },
                 { "_EnableDetail",     "_UC_DETAIL_ON"     },
                 { "_EnableAOMap",      "_UC_AOMAP_ON"      },
-                { "_EnableEmission",   "_UC_EMISSION_ON"   }
+                { "_EnableEmission",   "_UC_EMISSION_ON"   },
+                { "_EnableBeach",      "_UC_BEACH_ON"      } // UC-T07-07: the declared shore variant must follow its actual material toggle.
             };
 
         // Foldout state is per-session view preference, not material data.

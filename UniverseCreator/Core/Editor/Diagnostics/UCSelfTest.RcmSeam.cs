@@ -16,26 +16,20 @@
 //           body to its authored level. This is the contract DamReservoirReconciler
 //           drives every settle pass; the scene-heavy basin re-dig it also does is
 //           covered by the build itself, not re-run here.
-//    * U-5  The provider surface a tool reads the world through stays at EXACTLY six
-//           members. A river's shape and a dam's levels travel as DATA (the reach
-//           publication and the shape inbox), never as a seventh interface method,
-//           because growing that surface reads as drift to any tool built against the
-//           older count. This pins the count so a seventh member cannot ship silently.
+//    * U-5  REMOVED (PLG-5). The old IPCGDataProvider provider-surface pin went with the
+//           linker: an external system no longer reads the world through a fixed
+//           interface surface, it reads through UCPluginContext samplers the host hands
+//           it, so there is no member-count to pin. The dam governance pin (U-1) stays -
+//           it is UCWaterBody behaviour, nothing to do with the linker.
 // -----------------------------------------------------------------------------
 
 using UnityEngine;
-using UniverseCreator.Integration;
 using UniverseCreator.TerrainSystem;
 
 namespace UniverseCreator.Editor.Diagnostics
 {
     public static partial class UCSelfTest
     {
-        // U-5. The IPCGDataProvider surface is the versioned contract a path tool reads the world through. B-27's whole
-        // request/publish design exists to avoid growing it, so the count is pinned here: a seventh member added by a
-        // well-meant "just expose the river depth" would fail this immediately rather than ship and read as drift.
-        private const int ExpectedProviderMemberCount = 6;
-
         private static void TestReservoirGovernance()
         {
             GameObject go = new GameObject("uc_selftest_reservoir");
@@ -73,15 +67,6 @@ namespace UniverseCreator.Editor.Diagnostics
             {
                 Object.DestroyImmediate(go);
             }
-        }
-
-        private static void TestProviderSurfaceStaysSixMembers()
-        {
-            Check(PathProviderSocket.PublishedProviderMemberCount == ExpectedProviderMemberCount,
-                "the IPCGDataProvider surface is no longer " + ExpectedProviderMemberCount + " members (it is now "
-                + PathProviderSocket.PublishedProviderMemberCount + "). A river's shape and a dam's levels must travel "
-                + "as data through the reach publication and the shape inbox, never as a new provider method -- growing "
-                + "this surface reads as drift to every tool built against the older count.");
         }
     }
 }

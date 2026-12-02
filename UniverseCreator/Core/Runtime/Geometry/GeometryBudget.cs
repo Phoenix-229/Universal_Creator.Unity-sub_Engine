@@ -32,10 +32,18 @@ namespace UniverseCreator.TerrainSystem.Geometry
     public sealed class RollingMedian
     {
         private readonly float[] _buf;
+        // UC-T04-11: one owner reuses sorting storage; repeated governor reads must not allocate per frame.
+        private readonly float[] _sorted;
         private int _count;
         private int _head;
+        private bool _dirty;
+        private float _median;
 
-        public RollingMedian(int capacity) { _buf = new float[capacity < 1 ? 1 : capacity]; }
+        public RollingMedian(int capacity)
+        {
+            _buf = new float[capacity < 1 ? 1 : capacity];
+            _sorted = new float[_buf.Length];
+        }
 
         public int Count => _count;
         public int Capacity => _buf.Length;
@@ -46,18 +54,21 @@ namespace UniverseCreator.TerrainSystem.Geometry
             _buf[_head] = value;
             _head = (_head + 1) % _buf.Length;
             if (_count < _buf.Length) _count++;
+            _dirty = true;
         }
 
         /// <summary>The median of the samples in the window (0 when empty). Odd count → the middle sample; even →
-        /// the mean of the two middle samples.</summary>
+        /// the mean of the two middle samples. UC-T04-11: cached until the next Add; instance ownership is thread-confined.</summary>
         public float Median()
         {
             if (_count == 0) return 0f;
-            var tmp = new float[_count];
-            Array.Copy(_buf, tmp, _count);
-            Array.Sort(tmp);
+            if (!_dirty) return _median;
+            Array.Copy(_buf, _sorted, _count);
+            Array.Sort(_sorted, 0, _count);
             int mid = _count / 2;
-            return (_count & 1) == 1 ? tmp[mid] : 0.5f * (tmp[mid - 1] + tmp[mid]);
+            _median = (_count & 1) == 1 ? _sorted[mid] : (float)(0.5 * ((double)_sorted[mid - 1] + _sorted[mid]));
+            _dirty = false;
+            return _median;
         }
     }
 

@@ -196,10 +196,10 @@ namespace UniverseCreator.TerrainSystem
                  "the tier in force - for diagnosis, never for a shipped frame.")]
         public LightingDebug.DebugMode debugView = LightingDebug.DebugMode.Off;
 
-        /// <summary>The world this lighting belongs to, or null when loose in a scene.</summary>
+        /// <summary>The owning world, including an inactive parent during authoring/loading; null when loose in a scene.</summary>
         public UniverseCreatorObject World
         {
-            get { return GetComponentInParent<UniverseCreatorObject>(); }
+            get { return GetComponentInParent<UniverseCreatorObject>(true); } // UC-T08-14: ownership survives inactive authoring roots, as it does for weather.
         }
 
         // =====================================================================
@@ -239,7 +239,7 @@ namespace UniverseCreator.TerrainSystem
         /// horizontal spacing scaled by the resolved tier, times the fixed vertical
         /// levels. A pure function of the world size and those two numbers - no bake,
         /// no random - so the count is exact before a probe is filled. Zero when the
-        /// component is loose in a scene with no world to size against. (§8.8)
+        /// component is loose in a scene with no world to size against or inputs are invalid; extreme finite counts saturate at long.MaxValue. (§8.8)
         /// </summary>
         public long EstimatedProbeCount
         {
@@ -251,21 +251,22 @@ namespace UniverseCreator.TerrainSystem
                 Vector3 size = w.GetWorldSize();
                 float spacing = settings.probeSpacing * ResolvedTierSettings.probeSpacingScale;
 
-                long across = IrradianceGrid.ProbesAcross(size.x, spacing);
-                long deep   = IrradianceGrid.ProbesAcross(size.z, spacing);
-                long levels = Mathf.Max(1, LightingConstants.IrradianceVerticalLevels);
-                return across * deep * levels;
+                if (!RiverChannelSnapshot.Finite(size.x) || !RiverChannelSnapshot.Finite(size.z) || !RiverChannelSnapshot.Finite(spacing) ||
+                    size.x <= 0 || size.z <= 0 || spacing <= 0) return 0;
+                spacing = Mathf.Max(1, spacing);
+                double count = (System.Math.Floor((double)size.x / spacing) + 1) * (System.Math.Floor((double)size.z / spacing) + 1) * LightingConstants.IrradianceVerticalLevels;
+                return count >= long.MaxValue ? long.MaxValue : (long)count; // UC-T08-12: previews must not wrap while the runtime rejects huge grids.
             }
         }
 
         /// <summary>
         /// GPU bytes the irradiance grid would upload for this world - <see
         /// cref="EstimatedProbeCount"/> priced by the upload format's own per-probe cost,
-        /// so the driver's packing and this preview can never disagree on the figure.
+        /// so the driver's packing and this preview can never disagree on the figure. Extreme estimates saturate at long.MaxValue.
         /// </summary>
         public long EstimatedIrradianceBytes
         {
-            get { return IrradianceUpload.GpuBytes(EstimatedProbeCount); }
+            get { long count = EstimatedProbeCount; return count > long.MaxValue / IrradianceUpload.GpuBytes(1) ? long.MaxValue : IrradianceUpload.GpuBytes(count); }
         }
 
         private void OnValidate()
@@ -277,10 +278,9 @@ namespace UniverseCreator.TerrainSystem
             // the weather system. Clamping a copy of them here is what a second
             // owner looks like before anyone notices.
 
-            // Vegetation resolves latitude, tilt, day length and radiation from
-            // here and then caches the answer. OnValidate is the only signal that
-            // any of them moved, so it is where the cache is dropped.
-            UCVegetationSystemManager.InvalidateForWorld(transform);
+            // UC-T08-07: render settings refresh appearance; the weather clock/climate retain placement authority.
+            UCVegetationSystemManager.ForWorld(transform)?.MarkAppearanceDirty();
+            ResetEnvironmentLighting();
 
             // Republish the one shader global on an inspector change. Update() no longer
             // ticks it every frame in edit mode (§36), so OnEnable + OnValidate are what
@@ -312,6 +312,8 @@ namespace UniverseCreator.TerrainSystem
 
         private void OnEnable()
         {
+            CaptureInitialLighting(); // UC-T08-07: remember incoming bindings before this owner's first publication.
+            BindEnvironmentGraph(GetComponentInParent<UCWorldGraphBindings>(true)); // UC-T05-04: resolve the graph owner once for existing runtime drivers.
             PublishEnvReflectionStrength();
             // Event-driven: light the world ONCE so the scene view shows it without a
             // per-frame edit-mode loop. This path may create the moon light; OnValidate
@@ -335,13 +337,10 @@ namespace UniverseCreator.TerrainSystem
 
         private void OnDisable()
         {
-            Shader.SetGlobalFloat(s_EnvReflectionStrengthId, 0f);
-            // Match UC_Sky.hlsl / UC_Lighting.hlsl's "no controller" contract: exposure 0
-            // reads the sky table as black and zero extinction leaves the air lossless, so a
-            // torn-down world never leaves a stale sky or a coloured sun lit on the next scene. (§33)
-            Shader.SetGlobalFloat(s_SkyExposureId, 0f);
-            Shader.SetGlobalVector(s_BeamExtinctionId, Vector4.zero);
+            ReleaseEnvironmentLighting(); // UC-T08-07: unwind owned views and retire resources without clearing another world's bindings.
         }
+
+        private void OnDestroy() => ReleaseEnvironmentLighting(); // UC-T08-07: idempotent retirement also covers externally destroyed owners.
 
         /// <summary>
         /// Push the resolved tier's reflection strength to the shader global, or 0 when the

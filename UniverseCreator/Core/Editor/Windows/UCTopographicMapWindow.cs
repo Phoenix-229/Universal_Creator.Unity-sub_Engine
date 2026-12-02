@@ -159,7 +159,13 @@ namespace UniverseCreator.Editor.Windows
                         }
                     }
                     
-                    float contourHeight = Mathf.Round(height / 50f) * 50f;
+                    // Contour label step. 4 m, not 50 m (author request 2026-10-09): a 50 m
+                    // bucket is so coarse that a plain and the hill above it read the same
+                    // number, so a lift of a few metres is invisible on the map and the
+                    // author cannot confirm the sea-level fixes actually moved the ground.
+                    // 4 m resolves the difference while staying readable. Editor display
+                    // only - it changes no terrain, just how finely the readout is quantised.
+                    float contourHeight = Mathf.Round(height / 4f) * 4f;
                     
                     float screenX = mapRect.x + mapRect.width * u;
                     float screenY = mapRect.y + mapRect.height * (1f - v); 

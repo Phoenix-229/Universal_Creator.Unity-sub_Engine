@@ -49,7 +49,9 @@
 
 using System.Collections.Generic;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using UniverseCreator.TerrainSystem;
 
 namespace UniverseCreator.Editor.Utilities
@@ -58,6 +60,8 @@ namespace UniverseCreator.Editor.Utilities
     public static class EditModeChunkDriver
     {
         private static UniverseCreatorObject[] worlds = new UniverseCreatorObject[0];
+        private static readonly System.Func<UCWorldGraphBindings, System.Threading.Tasks.Task<bool>> runBoundVegetation =
+            binding => VegetationGraphAuthoring.Run(binding);
         private static readonly Dictionary<UniverseCreatorObject, int> progressIds =
             new Dictionary<UniverseCreatorObject, int>();
 
@@ -66,6 +70,7 @@ namespace UniverseCreator.Editor.Utilities
             EditorApplication.update += OnEditorUpdate;
             EditorApplication.hierarchyChanged += Rescan;
             EditorApplication.playModeStateChanged += OnPlayModeChanged;
+            EditorSceneManager.sceneOpened += OnSceneOpened;
 
             // The static constructor runs during the reload itself, where the scene is
             // not necessarily loaded and Terrain state must not be written. delayCall
@@ -86,7 +91,11 @@ namespace UniverseCreator.Editor.Utilities
             if (state == PlayModeStateChange.EnteredEditMode) RestoreAll();
         }
 
-        private static void RestoreAll()
+        private static void OnSceneOpened(Scene scene, OpenSceneMode mode) => RestoreWorlds(scene);
+
+        private static void RestoreAll() => RestoreWorlds(default);
+
+        private static void RestoreWorlds(Scene openedScene)
         {
             if (EditorApplication.isPlayingOrWillChangePlaymode) return;
 
@@ -99,6 +108,10 @@ namespace UniverseCreator.Editor.Utilities
 
                 ChunkManager cm = w.Chunks;
                 if (cm == null) continue;
+                // UC repair 37: a scene opened after editor startup restores its archive
+                // without cancelling rebuilds in other open scenes.
+                if (openedScene.IsValid() && (w.gameObject.scene != openedScene ||
+                    (!cm.HasAcceptedTerrainArchive && !cm.HasSavedCompanionGround))) continue;
 
                 cm.Initialize(w);
 
@@ -118,7 +131,7 @@ namespace UniverseCreator.Editor.Utilities
                 // Said out loud only when the restore had to re-bake, because that is the
                 // case where the user will see cells fill in and should know why. A world
                 // that came back whole says nothing at all.
-                if (queued > 0)
+                if (queued > 0 && string.IsNullOrEmpty(cm.ReadinessDiagnostic)) // UC climate restore: a synchronously failed recovery is not running in the background.
                     Debug.Log("Universe Creator: '" + w.name + "' came back with " + queued
                               + " cell(s) missing their surface - re-baking those in the "
                               + "background. The rest were kept as they were.", w);
@@ -157,6 +170,10 @@ namespace UniverseCreator.Editor.Utilities
             if (EditorApplication.isPlayingOrWillChangePlaymode) return;
 
             bool wrote = false;
+            TextureGraphBake.PumpAutomatic();
+            var bindings = UCWorldGraphBindings.EditorBindings;
+            for (int i = bindings.Count - 1; i >= 0; i--)
+                bindings[i].PumpCompanionRefresh(TextureGraphBake.PumpBoundWorld, runBoundVegetation);
 
             for (int i = 0; i < worlds.Length; i++)
             {

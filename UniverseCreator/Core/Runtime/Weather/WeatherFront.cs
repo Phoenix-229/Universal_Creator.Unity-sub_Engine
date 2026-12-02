@@ -199,12 +199,16 @@ namespace UniverseCreator.Weather
             float latitudeDeg, float timeDays, float airDensityKgPerM3,
             float angularVelocityRadPerS = AtmoConstants.EarthAngularVelocityRadPerS)
         {
+            return BalancedWindFromGradientCompassMPerS(field != null ? AnomalyGradientHpaPerM(
+                field, worldX, worldZ, latitudeDeg, timeDays) : Vector2.zero, latitudeDeg, airDensityKgPerM3, angularVelocityRadPerS);
+        }
+
+        // UC-T08-06: cache the expensive gradient, then retain the existing density, hemisphere and speed-limit maths for each local air sample.
+        internal static Vector2 BalancedWindFromGradientCompassMPerS(Vector2 gradHpaPerM, float latitudeDeg, float airDensityKgPerM3,
+            float angularVelocityRadPerS = AtmoConstants.EarthAngularVelocityRadPerS)
+        {
             Vector2 mean = WeatherCellField.SteeringCompassMPerS(latitudeDeg);
-
-            if (field == null || airDensityKgPerM3 <= 0f) return mean;
-
-            Vector2 gradHpaPerM = AnomalyGradientHpaPerM(
-                field, worldX, worldZ, latitudeDeg, timeDays);
+            if (airDensityKgPerM3 <= 0f) return mean;
 
             float gradHpaMagnitude = gradHpaPerM.magnitude;
             float gradPaPerM = gradHpaMagnitude
@@ -259,6 +263,12 @@ namespace UniverseCreator.Weather
             Vector2 aloft = BalancedWindCompassMPerS(
                 field, worldX, worldZ, latitudeDeg, timeDays,
                 airDensityKgPerM3, angularVelocityRadPerS);
+
+            return SurfaceFromBalancedCompassMPerS(aloft, latitudeDeg, angularVelocityRadPerS);
+        }
+        internal static Vector2 SurfaceFromBalancedCompassMPerS(Vector2 aloft, float latitudeDeg,
+            float angularVelocityRadPerS = AtmoConstants.EarthAngularVelocityRadPerS)
+        {
 
             float turnDeg = AtmoConstants.SurfaceFrictionTurnDeg
                             * RotationalBalance(latitudeDeg,

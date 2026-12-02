@@ -49,33 +49,41 @@ namespace UniverseCreator.TerrainSystem
                                  int cellsPerSide, int samplesPerCell, float heightOffset,
                                  System.Func<float, float, float> sampleHeight)
         {
+            int side = Mathf.Max(1, cellsPerSide);
+            Build(mesh, worldMinCorner, cellSize, new Coord(side, side), samplesPerCell, heightOffset, sampleHeight);
+        }
+
+        internal static void Build(Mesh mesh, Vector3 worldMinCorner, float cellSize,
+                                   Coord cells, int samplesPerCell, float heightOffset,
+                                   System.Func<float, float, float> sampleHeight)
+        {
             if (mesh == null) return;
 
-            cellsPerSide = Mathf.Max(1, cellsPerSide);
             samplesPerCell = Mathf.Clamp(samplesPerCell, 1, 64);
 
-            int lines = cellsPerSide + 1;                     // boundaries per axis
-            int steps = samplesPerCell * cellsPerSide;         // segments along a boundary
-            int pointsPerLine = steps + 1;
-            float span = cellSize * cellsPerSide;
-            float step = span / steps;
-
             // Two families: boundaries at constant x running along z, and the reverse.
-            int vertCount = lines * pointsPerLine * 2;
+            int xLines = cells.x + 1, zLines = cells.z + 1;
+            int xSteps = samplesPerCell * cells.x, zSteps = samplesPerCell * cells.z;
+            int segments = xLines * zSteps + zLines * xSteps;
+            int vertCount = segments + xLines + zLines;
             Vector3[] verts = new Vector3[vertCount];
-            int[] indices = new int[lines * steps * 2 * 2];
+            int[] indices = new int[segments * 2];
 
             int v = 0;
             int w = 0;
 
             for (int family = 0; family < 2; family++)
             {
+                int lines = family == 0 ? xLines : zLines;
+                int steps = family == 0 ? zSteps : xSteps;
+                float span = cellSize * (family == 0 ? cells.z : cells.x);
+                float step = span / steps;
                 for (int i = 0; i < lines; i++)
                 {
                     float fixedAxis = i * cellSize;
                     int lineStart = v;
 
-                    for (int s = 0; s < pointsPerLine; s++)
+                    for (int s = 0; s <= steps; s++)
                     {
                         float moving = s * step;
 

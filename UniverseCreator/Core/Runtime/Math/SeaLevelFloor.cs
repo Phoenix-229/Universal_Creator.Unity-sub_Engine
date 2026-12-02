@@ -27,7 +27,10 @@
 //                       so the sea bed keeps its depth and the ocean is not erased.
 //    - Closed basin   : below sea, not ocean, but a real depression that pools water
 //                       (the lake/inland-sea system fills it later in the settle
-//                       phase). Left alone so its basin survives.
+//                       phase). Left alone so its basin survives - a basin holding
+//                       water is a lake bed, not dry land. Lifting these terraced
+//                       the author's lake basins into stepped pits (2026-10-06), so
+//                       the exemption is deliberate and must not be removed again.
 //    - Dry-land dip   : below sea, not ocean, not a pooling basin. THIS is the
 //                       artifact. Raised to sea level with a SmoothStep coast grade.
 //
@@ -64,9 +67,12 @@ namespace UniverseCreator.Nodes
         /// new shore is a graded beach rather than a cliff at the waterline.
         /// </param>
         /// <param name="basinDepth">
-        /// Pooled depth above which a non-ocean depression counts as a real basin and
-        /// is exempt (a lake will fill it). Below this it is treated as a dry-land dip
-        /// and raised.
+        /// Retained for signature compatibility with the callers that pass the shared
+        /// basin threshold (HeightOutputNode, UCSelfTest) and with
+        /// <see cref="ContinentalRise"/>, which still needs it. This pass no longer
+        /// reads it: every cell it can act on is already below the waterline, so a
+        /// pooling exemption here could only ever protect sub-sea dry ground, which is
+        /// the artifact rather than a lake basin. See the class header.
         /// </param>
         /// <param name="freeboard">
         /// Normalised height a lifted dry-land dip is raised ABOVE sea, so dry ground is
@@ -75,9 +81,14 @@ namespace UniverseCreator.Nodes
         /// and closed lake basins are never touched, so the sea's own depth is preserved.
         /// </param>
         /// <param name="strength">0..1 blend of the lift, 1 = full.</param>
+        /// <param name="stop">Optional worker cancellation; do not publish a cancelled output.</param>
+        /// <param name="lakeMask">Optional accepted lake occupancy on the drainage grid, values 0..1. Never modified.</param>
+        /// <param name="shoreBlendMetres">Metres over which coastal freeboard is released; zero retains legacy direct-call behavior.</param>
+        /// <param name="shoreDeadzoneMetres">Metres from the ocean exempt from freeboard, nonnegative.</param>
         public static void Apply(WorldDrainage wd, Matrix src, float seaLevel,
                                  float coastGrade, float basinDepth, float freeboard,
-                                 float strength, StopToken stop)
+                                 float strength, StopToken stop, float[] lakeMask = null,
+                                 float shoreBlendMetres = 0, float shoreDeadzoneMetres = 0)
         {
             if (wd == null || src == null || strength <= 1e-5f) return;
             if (wd.height == null || wd.filled == null) return;
@@ -103,11 +114,22 @@ namespace UniverseCreator.Nodes
             // 2) Coarse "allowed to raise" field: below sea, not ocean, not a real
             //    pooling basin. Kept as a float so the per-chunk read blends smoothly
             //    across the coast instead of stepping cell to cell.
+            //
+            //    The basin exemption was briefly removed on 2026-10-06 so that sub-sea
+            //    closed depressions would be lifted. The author's live world showed that
+            //    to be wrong - it terraced the lake basins into stepped pits - and the
+            //    instruction was explicit: "make sure you do not affect the basins". A
+            //    depression that holds WATER is a lake bed, not dry land, so it is exempt
+            //    at any elevation. The "no plain at or below sea level" guarantee is
+            //    carried instead by ContinentalRise running LAST (so CoastalShelf cannot
+            //    cut it back to the waterline) and by its smooth lift.
             float[] raise = new float[count];
             for (int i = 0; i < count; i++)
             {
                 float h = wd.height.arr[i];
-                if (h >= sea || ocean[i]) continue;                 // land or sea: no lift
+                if (ocean[i] || lakeMask != null && i < lakeMask.Length && lakeMask[i] > 0.5f) continue;
+                // UC-T08-15: include the transition ABOVE sea; a binary below-sea permission printed a freeboard step.
+                if (h >= dryFloor + band) continue;
                 float pooled = wd.filled[i] - h;                    // depression depth here
                 if (pooled > basinDepth) continue;                  // real basin: a lake's job
                 raise[i] = 1f;
@@ -116,6 +138,14 @@ namespace UniverseCreator.Nodes
 
             // 3) Read the coarse permission field onto this chunk's lattice.
             float[] chunkRaise = wd.ReadAtChunk(raise, src, WorldRead.Bilinear);
+            float[] chunkDist = null;
+            if (shoreBlendMetres > 0)
+            {
+                Vector2 pix = wd.height.PixelSize;
+                var distance = CoastalShelf.ChamferDistanceToOcean(ocean, wd.resX, wd.resZ,
+                    Mathf.Max(1e-3f, pix.x), Mathf.Max(1e-3f, pix.y), shoreBlendMetres + shoreDeadzoneMetres);
+                chunkDist = wd.ReadAtChunk(distance, src, WorldRead.Bilinear);
+            }
             if (stop != null && stop.StopRequested) return;
 
             // 4) Lift, using THIS chunk's fine height so the waterline is sharp. A cell
@@ -129,12 +159,20 @@ namespace UniverseCreator.Nodes
                 if (w <= 0f) continue;
 
                 float h = src.arr[i];
-                float t = Mathf.Clamp01((h - sea) / band);
-                float s = t * t * (3f - 2f * t);                    // SmoothStep(t)
-                float floored = Mathf.Lerp(dryFloor, h, s);         // dry ground floors ABOVE sea
-                float lifted  = h > floored ? h : floored;          // raise only
+                float release = chunkDist == null ? 1f : ShoreRelease(chunkDist[i], shoreBlendMetres, shoreDeadzoneMetres);
+                if (release <= 0) continue;
+                float localFloor = Mathf.Lerp(sea, dryFloor, release);
+                float lifted = ContinentalRise.SoftMax(h, localFloor, band);
                 src.arr[i] = h + (lifted - h) * w * amt;
             }
+        }
+
+        // UC-T08-15: one release curve for floor/shelf/rise, in metres, with zero value/slope at either boundary.
+        internal static float ShoreRelease(float distanceMetres, float blendMetres, float deadzoneMetres)
+        {
+            if (blendMetres <= 0) return 1;
+            float t = Mathf.Clamp01((distanceMetres - Mathf.Max(0, deadzoneMetres)) / Mathf.Max(1, blendMetres));
+            return t * t * (3 - 2 * t);
         }
 
         /// <summary>

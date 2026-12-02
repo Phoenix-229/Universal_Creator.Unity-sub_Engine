@@ -56,7 +56,7 @@ namespace UniverseCreator.Nodes.Outputs
     /// <see cref="MicroReliefField"/>. It writes no render state; an unwired instance emits zeros.
     /// </summary>
     [System.Serializable]
-    public class MicroReliefOutput : Generator
+    public class MicroReliefOutput : Generator, IPreparedGraphInputHash, ILithologySnapshotInput
     {
         public override string NodeName { get { return "Micro-Relief Output"; } }
         public override NodeCategory Category { get { return NodeCategory.Utility; } }
@@ -67,6 +67,18 @@ namespace UniverseCreator.Nodes.Outputs
 
         /// <summary>The stratigraphic column read at each pixel. Null = no geology; the node emits zeros.</summary>
         public LithologyProfile profile;
+        [System.NonSerialized] private ulong preparedProfileHash;
+        [System.NonSerialized] private LithologyProfile capturedProfile;
+        [System.NonSerialized] private bool hasCapturedProfile;
+        LithologyProfile ILithologySnapshotInput.SourceProfile { get { return profile; } }
+        LithologyProfile ILithologySnapshotInput.CapturedProfile { get { return hasCapturedProfile ? capturedProfile : profile; } }
+        void ILithologySnapshotInput.BindCapturedProfile(LithologyProfile value) { capturedProfile = value; hasCapturedProfile = true; }
+
+        /// <summary>UC-T01-07: fingerprints every copied column/structure value on the main thread before a bake.</summary>
+        public override void PrepareMainThread() { base.PrepareMainThread(); preparedProfileHash = PreparedLithologyInputs.Fingerprint(((ILithologySnapshotInput)this).CapturedProfile); }
+        /// <summary>Returns the prepared column fingerprint; absence has a distinct nonzero hash.</summary>
+        /// <remarks>Call after PrepareMainThread. No Unity API is accessed here.</remarks>
+        public ulong GetPreparedInputHash() { return preparedProfileHash; }
 
         /// <summary>Seed handed to the outcrop resolver and the relief field so the reading is deterministic.</summary>
         public int seed = 12345;
@@ -93,10 +105,12 @@ namespace UniverseCreator.Nodes.Outputs
             Matrix height = GetInputMatrix(tile, 0, stop);
             if (stop != null && stop.StopRequested) return null;
 
-            if (height == null || profile == null || profile.UnitCount == 0)
+            LithologyProfile inputProfile = ((ILithologySnapshotInput)this).CapturedProfile;
+            // UC-T01-06: copied profiles remain alive via the tile lease; use managed identity on workers.
+            if (height == null || ReferenceEquals(inputProfile, null) || inputProfile.UnitCount == 0)
                 return tile.CreateMatrix();
 
-            return ComputeChannel(height, profile, outputIndex, seed, contactBlendM, stop);
+            return ComputeChannel(height, inputProfile, outputIndex, seed, contactBlendM, stop);
         }
 
         /// <summary>
@@ -114,7 +128,7 @@ namespace UniverseCreator.Nodes.Outputs
                 worldSize = height.worldSize,
                 worldHeight = height.worldHeight
             };
-            if (profile == null || profile.UnitCount == 0) return result;
+            if (ReferenceEquals(profile, null) || profile.UnitCount == 0) return result; // UC-T01-06: worker-safe identity.
 
             MicroReliefField field = MicroReliefField.CreateDefault();
 

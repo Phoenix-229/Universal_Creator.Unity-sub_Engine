@@ -161,6 +161,8 @@ namespace UniverseCreator.Editor.Diagnostics
             TestSeasonalHeightAndCanopy();
             TestWetnessSnowAppearance();
             TestKrummholzDwarfing();
+            TestTreelineSofteningBandsThePresence();
+            TestBareGroundAssertsNamedEdges();
         }
 
         /// <summary>
@@ -643,6 +645,154 @@ namespace UniverseCreator.Editor.Diagnostics
         }
 
         // ---------------------------------------------------------------------
+        //  V-25  TREELINE AS A BAND, NOT A CONTOUR LINE  (gate TREE1)
+        // ---------------------------------------------------------------------
+
+        /// <summary>
+        /// The treeline is the bug the user named: a hard warmest-month compare draws
+        /// it as a painted stripe round a mountain. Softening (trees only, opt-in)
+        /// turns it into the krummholz band - presence ramps across the band so the
+        /// line frays and follows the ground. Four things are pinned: default-off
+        /// changes nothing; a warm site is untouched by the band; the band fades a
+        /// site that the hard cut rejected outright; and it is tree-only, so a shrub
+        /// still takes the hard edge and keeps its ground above the line.
+        /// </summary>
+        private static void TestTreelineSofteningBandsThePresence()
+        {
+            float band = EcoConstants.EcotoneTreelineBandC;
+
+            EcoEnvelope tree = PermissiveTree();
+            Check(!tree.treelineSoftening,
+                  "TREE1 treeline softening must default off, so existing worlds do not shift");
+
+            // A site warm enough to clear the band: the band factor is 1, so turning
+            // softening on must leave a warm forest exactly as it was.
+            float warmOff = SpeciesSuitability.Evaluate(tree, SiteAtWarmth(tree, tree.warmestMonthMinC + band + 1f));
+            tree.treelineSoftening = true;
+            float warmOn = SpeciesSuitability.Evaluate(tree, SiteAtWarmth(tree, tree.warmestMonthMinC + band + 1f));
+            Check(warmOff > 0.9f, "TREE1 a warm, otherwise-ideal tree site must score near 1");
+            CheckClose(warmOn, warmOff, "TREE1 softening must not touch a site above the band");
+
+            // At the old hard line the ramp is at its midpoint: present but half-vigour.
+            EcoEnvelope hard = PermissiveTree();            // softening off
+            float lineHard = SpeciesSuitability.Evaluate(hard, SiteAtWarmth(hard, hard.warmestMonthMinC));
+            float lineSoft = SpeciesSuitability.Evaluate(tree, SiteAtWarmth(tree, tree.warmestMonthMinC));
+            Check(lineSoft > 0f && lineSoft < lineHard,
+                  "TREE1 at the line the softened tree must be present but weaker than the hard cut");
+            CheckClose(lineSoft, 0.5f * lineHard,
+                       "TREE1 the band midpoint must halve vigour (smoothstep at t=0.5)");
+
+            // Below the old line, inside the band: the hard cut rejects outright, the
+            // band keeps a dwarfed presence. This is the frayed edge the task wants.
+            float belowHard = SpeciesSuitability.Evaluate(hard, SiteAtWarmth(hard, hard.warmestMonthMinC - band * 0.5f));
+            float belowSoft = SpeciesSuitability.Evaluate(tree, SiteAtWarmth(tree, tree.warmestMonthMinC - band * 0.5f));
+            Check(belowHard <= 0f, "TREE1 the hard cut must reject a site below the warmest-month minimum");
+            Check(belowSoft > 0f, "TREE1 the band must carry presence below the old line - the krummholz zone");
+
+            // Past the cold edge of the band there is genuinely no tree, softened or not.
+            float coldSoft = SpeciesSuitability.Evaluate(tree, SiteAtWarmth(tree, tree.warmestMonthMinC - band - 1f));
+            Check(coldSoft <= 0f, "TREE1 below the whole band the tree must still be absent");
+
+            // Tree-only: a shrub survives above the treeline, so the band must not
+            // apply to it - it keeps the hard edge at its own stated minimum.
+            EcoEnvelope shrub = PermissiveTree();
+            shrub.lifeForm = LifeForm.Shrub;
+            shrub.treelineSoftening = true;
+            float shrubBelow = SpeciesSuitability.Evaluate(shrub, SiteAtWarmth(shrub, shrub.warmestMonthMinC - band * 0.5f));
+            Check(shrubBelow <= 0f, "TREE1 the band is a tree concern; a shrub keeps the hard cut");
+        }
+
+        /// <summary>A tree envelope with every gate but the treeline opened, so a test
+        /// can vary warmest-month temperature alone and read the treeline's effect.</summary>
+        private static EcoEnvelope PermissiveTree()
+        {
+            EcoEnvelope e = new EcoEnvelope();
+            e.lifeForm = LifeForm.Tree;
+            e.warmestMonthMinC = 6.4f;
+            e.tempLethalMinC = -60f; e.tempLethalMaxC = 60f;
+            e.frostFreeFractionMin = 0f; e.gddMinRequired = 0f;
+            e.useAbsoluteAltitude = false;
+            e.rockinessMax = 1f; e.soilDepthMinM = 0f;
+            e.saltTolerance = 1f; e.windExposureMax = 1f; e.snowLoadMaxKgPerM2 = 1e9f;
+            e.aridityMin = 0f; e.aridityMax = 1e9f;
+            e.slopeOptimumDeg = 0f; e.slopeToleranceDeg = 90f;
+            e.tidalZone = TidalZone.None;
+            e.submergedDepthRangeM = Vector2.zero; e.floodTolerance = 1f;
+            e.distanceToWaterMinM = 0f; e.distanceToWaterMaxM = -1f;
+            e.waterTableMaxDepthM = -1f;
+            e.shadeTolerance = 1f;              // needs no light, so the light factor is 1
+            e.aspectPreferenceDeg = -1f;        // no aspect preference
+            e.curvaturePreference = 0f;
+            return e;
+        }
+
+        /// <summary>A site sitting at every one of a species' optima, so the Liebig
+        /// minimum is ~1 and only the warmest-month temperature decides the score.</summary>
+        private static EnvironmentSample SiteAtWarmth(EcoEnvelope e, float warmestMonthTempC)
+        {
+            return new EnvironmentSample
+            {
+                coldestMonthTempC = 0f,
+                warmestMonthTempC = warmestMonthTempC,
+                frostFreeFraction = 1f,
+                gdd = 0f,
+                altitudeM = 0f,
+                rockiness = 0f, soilDepthM = 10f,
+                saltFraction = 0f, windExposure = 0f, snowLoadKgPerM2 = 0f,
+                aridity = 0.5f,
+                meanAnnualTempC = e.tempOptimumC,
+                soilMoisture = e.moistureOptimum,
+                annualPrecipMm = e.precipOptimumMm,
+                twi = e.twiOptimum,
+                slopeDeg = e.slopeOptimumDeg,
+                soilFertility = e.soilFertilityOptimum,
+                aspectDeg = -1f,
+                curvature = 0f,
+                submergedDepthM = 0f,
+                distanceToWaterM = 100f,
+                waterTableDepthM = 0f
+            };
+        }
+
+        // ---------------------------------------------------------------------
+        //  V-24  BARE GROUND IS ASSERTED, NOT INFERRED  (gate BARE1)
+        // ---------------------------------------------------------------------
+
+        /// <summary>
+        /// The orphan this wiring connects: BareGround was built to give a mountaintop a
+        /// snowline you can point at, but nothing called it. Pinned here: the opt-in
+        /// defaults off (so existing worlds are untouched); the suppression factor is the
+        /// complement of coverage; a sub-freezing site resolves to full permanent-snow
+        /// bare; and an otherwise-ideal temperate site stays fully vegetated.
+        /// </summary>
+        private static void TestBareGroundAssertsNamedEdges()
+        {
+            Check(!new EcoSampleSettings().assertBareGround,
+                  "BARE1 asserting bare ground must default off, so no existing world shifts");
+
+            BareGroundState quarter = new BareGroundState { bareFraction = 0.25f };
+            CheckClose(BareGround.VegetationFactor(in quarter), 0.75f,
+                       "BARE1 the vegetation factor must be the complement of coverage");
+
+            EcoEnvelope tree = PermissiveTree();
+
+            // Below freezing year-round: permanent snow, the hardest edge there is.
+            BareGroundState snow = BareGround.Resolve(SiteAtWarmth(tree, -10f), 45f, null);
+            Check(snow.cause == BareGroundCause.PermanentSnow,
+                  "BARE1 a sub-freezing warmest month must read as permanent snow");
+            CheckClose(snow.bareFraction, 1f, "BARE1 permanent snow must be fully bare");
+            CheckClose(BareGround.VegetationFactor(in snow), 0f,
+                       "BARE1 nothing stands on permanent snow");
+
+            // Warm, flat, unsalted, sheltered: a vegetated site with no cause acting.
+            BareGroundState none = BareGround.Resolve(SiteAtWarmth(tree, 20f), 45f, null);
+            Check(none.cause == BareGroundCause.None,
+                  "BARE1 an ideal temperate site must have no bare-ground cause");
+            CheckClose(BareGround.VegetationFactor(in none), 1f,
+                       "BARE1 a vegetated site must not be suppressed");
+        }
+
+        // ---------------------------------------------------------------------
         //  V-13  DENSITY FROM SUITABILITY
         // ---------------------------------------------------------------------
 
@@ -930,6 +1080,21 @@ namespace UniverseCreator.Editor.Diagnostics
             // straw from another.
             Check(detailSrc.Contains("UCDetailHeightFrac("),
                   "UC_WindDetail must take the blade height from UCDetailHeightFrac");
+
+            // T-W3. The altitude/dryness cure must REPIGMENT toward _DryColor, not
+            // multiply the straw colour into the green albedo. A multiply has nowhere
+            // to go but darker - green has almost no red for a straw tint to scale -
+            // so as the altitude term drove the cure up the hill the sward only ever
+            // read as dirtier green, the "grass goes yellow / dried-out up the hill"
+            // bug. The season-ON path now routes the cure through the one HSV owner
+            // (UCRepigment) exactly as the season tint does. The season-OFF path keeps
+            // the cheap multiply, so a material with the tint off still pays no HSV -
+            // the case the mobile perf floor needs kept cheap.
+            Check(detailSrc.Contains("UCRepigment(albedo.rgb, _DryColor.rgb"),
+                  "UC_WindDetail must repigment the dry/altitude cure toward _DryColor "
+                  + "(green->gold by hue, blade value kept), not multiply straw into "
+                  + "green albedo - the multiply only darkens, which is the 'yellow up "
+                  + "the hill' bug");
 
             // --- the properties the C# side and the inspector rely on ---------
             Shader detail = Shader.Find(DetailShader);

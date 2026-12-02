@@ -23,6 +23,7 @@
 
 using System.Collections.Generic;
 using UnityEngine;
+using UniverseCreator.TerrainSystem; // UC-T03-08: lake criteria and reports share the captured world owner.
 
 namespace UniverseCreator.Nodes.Selectors
 {
@@ -106,6 +107,9 @@ namespace UniverseCreator.Nodes.Selectors
             Matrix waterLevel = GetInputMatrix(tile, 2, stop);
 
             Matrix dst = new Matrix(src);
+            // UC-T03-03: lake excavation belongs in both ground versions; it must not
+            // become a river exemption merely because this branch already carries a river.
+            if (src.trenchReference != null) dst.trenchReference = new Matrix(src.trenchReference);
 
             int resX = src.rect.size.x;
             int resZ = src.rect.size.z;
@@ -176,6 +180,11 @@ namespace UniverseCreator.Nodes.Selectors
                     // Never above its own surface, and deepening only.
                     if (bed > surface) bed = surface;
                     dst.arr[i] = Mathf.Clamp01(Mathf.Min(dst.arr[i], bed));
+                    if (dst.trenchReference != null)
+                    {
+                        float referenceBed = bed + (waterLevel == null ? src.trenchReference.arr[i] - src.arr[i] : 0f);
+                        dst.trenchReference.arr[i] = Mathf.Clamp01(Mathf.Min(dst.trenchReference.arr[i], referenceBed));
+                    }
                 }
             }
 
@@ -256,6 +265,8 @@ namespace UniverseCreator.Nodes.Selectors
         /// big water; lowering it below 60 starts reading noise as lakes.
         /// </summary>
         public float minAreaSquareMetres = 60f;
+        /// <summary>UC-T03-08: optional world-area count/area scaling; defaults retain all eligible basins and the absolute minimum above.</summary>
+        public LakeDistributionSettings lakeDistribution = new LakeDistributionSettings();
 
         /// <summary>Basins shallower than this are ignored, 0..1 of world height.</summary>
         public float minDepth = 0.002f;
@@ -293,13 +304,25 @@ namespace UniverseCreator.Nodes.Selectors
             // No solve means no standing water anywhere. Water Level still answers with
             // the ground so a wired port is never a hole in the world.
             if (solve == null)
-                return outputIndex == 2 ? new Matrix(src) : dst;
+            {
+                // UC-T03-03: even a ground-valued water-level fallback is a water product,
+                // not terrain carrying a river excavation reference.
+                if (outputIndex == 2) System.Array.Copy(src.arr, dst.arr, dst.arr.Length);
+                return dst;
+            }
 
-            float[] worldLevel = LakeSurface(solve, floor, sea,
-                                             Mathf.Max(0f, minAreaSquareMetres), stop);
+            // UC-T03-08: resolve once in world units, never per chunk or by changing the fill elevation.
+            var distribution = (lakeDistribution ?? new LakeDistributionSettings()).Resolve(
+                (double)tile.fullWorldSize.x * tile.fullWorldSize.z, 0, 0, 0, Mathf.Max(0f, minAreaSquareMetres));
+            Matrix selectionMask = inputMask == null ? null : ReadSelectionMask(tile, inputMask, stop);
             if (stop != null && stop.StopRequested) return null;
+            using var lakeSelectionMemory = tile.ReserveProductMemory(4096L + (long)solve.resX * solve.resZ * 64L); // UC-T03-08: selection scratch remains admitted through sampling.
+            float[] worldLevel = LakeSurface(solve, floor, sea, distribution.MinimumAreaM2, distribution.MaximumAreaM2,
+                lakeDistribution != null && lakeDistribution.scaleToWorld ? distribution.TargetCount : -1, out var report, stop, selectionMask);
+            if (stop != null && stop.StopRequested) return null;
+            LakeDistributionGraphPublication.Publish(tile, id + ":lakes", report, src, solve, worldLevel, inputMask, stop);
 
-            float[] level = solve.ReadAtChunk(worldLevel, dst, WorldRead.Minimum);
+            float[] level = solve.ReadAtChunk(worldLevel, dst, WorldRead.Minimum, stop); // UC-T03-04: cancel during chunk reads.
             if (stop != null && stop.StopRequested) return null;
 
             float norm = 1f / Mathf.Max(1e-4f, depthNormalise);
@@ -335,6 +358,31 @@ namespace UniverseCreator.Nodes.Selectors
             return dst;
         }
 
+        // Task 37: all chunks must choose the same basin set, including chunks that
+        // do not contain a basin floor. Keep the coarse mask under the revision budget.
+        private Matrix ReadSelectionMask(TileData tile, Matrix localMask, StopToken stop)
+        {
+            if (tile.Graph == null) return localMask;
+            int resolution = TileWindows.DrainageResolution(drainageResolution);
+
+            Matrix Read(StopToken token)
+            {
+                TileData view = TileWindows.WholeWorld(tile, resolution);
+                try
+                {
+                    Matrix mask = view.PullInput(this, 1, token) as Matrix;
+                    tile.TrackProductMemory(mask, id + ":lake-selection-mask");
+                    return mask;
+                }
+                finally { tile.RetireMemoryView(view); }
+            }
+
+            var cache = tile.drainageCache;
+            if (cache == null) return Read(stop);
+            string key = cache.BuildInputKey(this, 1, tile, resolution, 0f, false) + "|lake-selection-mask";
+            return cache.GetOrComputeProduct(key, Read, stop, tile);
+        }
+
         /// <summary>
         /// World-scale water surface: the spill elevation of every basin large enough
         /// to be a lake, and bare ground everywhere else.
@@ -351,19 +399,37 @@ namespace UniverseCreator.Nodes.Selectors
         /// </remarks>
         internal static float[] LakeSurface(WorldDrainage solve, float floor, float sea,
                                             float minArea, StopToken stop)
+        { return LakeSurface(solve, floor, sea, minArea, float.PositiveInfinity, -1, out _, stop); } // UC-T03-08: preserve the original method group.
+
+        // UC-T03-08: select only already eligible connected pools. Count limits never alter filled heights.
+        // Largest area ranks first, lowest solve cell breaks ties; one membership scan bounds retained work.
+        internal static float[] LakeSurface(WorldDrainage solve, float floor, float sea, float minArea,
+            float maxArea, int maximumCount, out LakeDistributionReport report, StopToken stop, Matrix selectionMask = null)
         {
+            report = null;
+            if (solve == null || solve.height == null || solve.height.arr == null || solve.filled == null ||
+                maximumCount < -1 || float.IsNaN(minArea) || float.IsInfinity(minArea) || minArea < 0 ||
+                float.IsNaN(maxArea) || maxArea < minArea || float.IsNaN(floor) || float.IsInfinity(floor) || floor < 0 ||
+                float.IsNaN(sea) || float.IsInfinity(sea))
+                throw new System.ArgumentException("Invalid lake selection area/count limits.");
+            if (stop != null && stop.StopRequested) return null;
             int resX = solve.resX;
             int resZ = solve.resZ;
             int count = resX * resZ;
 
             float[] ground = solve.height.arr;
             float[] filled = solve.filled;
+            if (ground.Length != count || filled.Length != count)
+                throw new System.ArgumentException("Lake selection lattice dimensions do not match the supplied fields."); // UC-T03-08.
 
             float[] level = new float[count];
             bool[] wet = new bool[count];
 
             for (int i = 0; i < count; i++)
             {
+                if (stop != null && (i & 1023) == 0 && stop.StopRequested) return null;
+                if (float.IsNaN(ground[i]) || float.IsInfinity(ground[i]) || float.IsNaN(filled[i]) || float.IsInfinity(filled[i]))
+                    throw new System.ArgumentException("Lake selection requires finite ground and filled samples.");
                 level[i] = ground[i];
                 wet[i] = filled[i] > sea + 1e-5f && filled[i] - ground[i] > floor;
             }
@@ -371,11 +437,14 @@ namespace UniverseCreator.Nodes.Selectors
             bool[] seen = new bool[count];
             int[] stack = new int[count];
             int[] body = new int[count];
+            int[] membership = new int[count];
+            for (int i = 0; i < count; i++) membership[i] = -1;
+            var eligible = new System.Collections.Generic.List<(int start, float area, LakeDistributionReport.Basin basin)>();
 
             for (int start = 0; start < count; start++)
             {
                 if (!wet[start] || seen[start]) continue;
-                if (stop != null && stop.StopRequested) return level;
+                if (stop != null && stop.StopRequested) return null;
 
                 // One standing body: every wet cell reachable from this one.
                 int top = 0;
@@ -385,6 +454,7 @@ namespace UniverseCreator.Nodes.Selectors
 
                 while (top > 0)
                 {
+                    if (stop != null && (size & 1023) == 0 && stop.StopRequested) return null; // UC-T03-08: large connected pools remain cancellable.
                     int i = stack[--top];
                     body[size++] = i;
 
@@ -397,12 +467,62 @@ namespace UniverseCreator.Nodes.Selectors
                     if (z < resZ - 1) { int n = i + resX; if (wet[n] && !seen[n]) { seen[n] = true; stack[top++] = n; } }
                 }
 
-                if (solve.AreaOfCells(size) < minArea) continue;   // a pond, not a lake
+                float area = solve.AreaOfCells(size);
+                if (area < minArea || area > maxArea) continue;
 
+                int deepest = start;
+                int minX = resX, minZ = resZ, maxX = 0, maxZ = 0;
                 for (int k = 0; k < size; k++)
-                    level[body[k]] = filled[body[k]];
+                {
+                    int cell = body[k];
+                    if (filled[cell] - ground[cell] > filled[deepest] - ground[deepest] ||
+                        (filled[cell] - ground[cell] == filled[deepest] - ground[deepest] && cell < deepest)) deepest = cell;
+                    int x = cell % resX, z = cell / resX;
+                    minX = Mathf.Min(minX, x); maxX = Mathf.Max(maxX, x);
+                    minZ = Mathf.Min(minZ, z); maxZ = Mathf.Max(maxZ, z);
+                }
+                Vector2 pitch = solve.height.PixelSize;
+                int seedX = deepest % resX, seedZ = deepest / resX;
+                Vector3 position = solve.height.PixelToWorld(solve.height.rect.offset.x + seedX, solve.height.rect.offset.z + seedZ);
+                if (selectionMask != null)
+                {
+                    // Task 37: eligibility follows the mask at the basin floor. The
+                    // accepted body still fills to its natural spill elevation.
+                    Vector2 pixel = selectionMask.WorldToPixel(position.x, position.z);
+                    if (!(selectionMask.GetInterpolated(pixel.x, pixel.y) > 0f)) continue;
+                }
+                for (int k = 0; k < size; k++) membership[body[k]] = eligible.Count;
+                float radius = Mathf.Max((Mathf.Max(seedX - minX, maxX - seedX) + 2) * pitch.x,
+                    (Mathf.Max(seedZ - minZ, maxZ - seedZ) + 2) * pitch.y);
+                float spill = position.y + (filled[deepest] - ground[deepest]) * solve.height.worldHeight;
+                eligible.Add((start, area, new LakeDistributionReport.Basin(position, spill, radius)));
             }
 
+            System.Collections.Generic.List<int> ranked = null;
+            if (maximumCount >= 0)
+            {
+                ranked = new System.Collections.Generic.List<int>(eligible.Count);
+                for (int i = 0; i < eligible.Count; i++) ranked.Add(i);
+                ranked.Sort((a, b) => { int order = eligible[b].area.CompareTo(eligible[a].area);
+                    return order != 0 ? order : eligible[a].start.CompareTo(eligible[b].start); });
+            }
+            int selectedCount = maximumCount < 0 ? eligible.Count : Mathf.Min(maximumCount, eligible.Count);
+            var selected = new bool[eligible.Count];
+            report = new LakeDistributionReport { RequestedCount = maximumCount, EligibleCount = eligible.Count,
+                SelectedCount = selectedCount, Basins = new LakeDistributionReport.Basin[selectedCount] };
+            for (int i = 0; i < selectedCount; i++)
+            {
+                int bodyIndex = ranked != null ? ranked[i] : i; selected[bodyIndex] = true; float area = eligible[bodyIndex].area;
+                report.Basins[i] = eligible[bodyIndex].basin;
+                report.SelectedAreaM2 += area;
+                report.SmallestAreaM2 = i == 0 ? area : Mathf.Min(report.SmallestAreaM2, area);
+                report.LargestAreaM2 = Mathf.Max(report.LargestAreaM2, area);
+            }
+            for (int i = 0; i < count; i++)
+            {
+                if (stop != null && (i & 1023) == 0 && stop.StopRequested) { report = null; return null; }
+                if (membership[i] >= 0 && selected[membership[i]]) level[i] = filled[i];
+            }
             return level;
         }
     }
@@ -459,12 +579,20 @@ namespace UniverseCreator.Nodes.Selectors
         /// </summary>
         public float benchWidth = 3f;
 
+        /// <summary>Steepest bank left beside the water, rise over run. 0.5 = about 27 degrees.
+        /// Lower gives a wider, gentler valley side; the cliff around a lake was this being unlimited.</summary>
+        [Range(0.1f, 2f)] public float bankSlope = 0.5f;
+
+        /// <summary>Most a dry bank may be raised to meet the water, in metres. Stops the seat
+        /// building a flat levee around a lake whose surface sits above the nearby ground.</summary>
+        public float maxRaiseMetres = 1.5f;
+
         /// <summary>
         /// Distance over which the bench eases back to the natural terrain, in
         /// metres. Too small reads as a moat; roughly a bank's own width reads as a
         /// bank.
         /// </summary>
-        public float skirtWidth = 30f;
+        public float skirtWidth = 90f;
 
         /// <summary>
         /// Clearance kept between the bed and the surface, 0-1 of world height. Stops
@@ -478,6 +606,7 @@ namespace UniverseCreator.Nodes.Selectors
         // Past this the padded pull re-evaluates the whole upstream graph over a much
         // larger rect for a blend the eye cannot follow anyway.
         private const int MaxMargin = 96;
+        private const float MinSkirtMetres = 60f;
 
         public override object Generate(int outputIndex, TileData tile, StopToken stop)
         {
@@ -486,40 +615,66 @@ namespace UniverseCreator.Nodes.Selectors
             // ring the width of the bench plus skirt is the complete fix. See
             // TileWindows for why drainage needs something else entirely.
             float mpp = MetresPerPixel(tile);
-            int margin = WaterBankSeat.MarginPixels(benchWidth, skirtWidth, mpp, MaxMargin);
+            // A skirt shorter than this cannot hold a hillside to a valley slope, which is what
+            // made the cliffs. Applied here so graphs saved with the old 30 m value are fixed too.
+            float skirt = Mathf.Max(skirtWidth, MinSkirtMetres);
+            int margin = WaterBankSeat.MarginPixels(benchWidth, skirt, mpp, MaxMargin);
 
             TileData view = TileWindows.Expand(tile, margin);
             if (view == null) { view = tile; margin = 0; }
 
-            Matrix src = view.PullInput(this, 0, stop) as Matrix;
-            if (src == null) return tile.CreateMatrix();
+            try
+            {
+                Matrix src = view.PullInput(this, 0, stop) as Matrix;
+                if (src == null) return tile.CreateMatrix();
 
-            Matrix level = view.PullInput(this, 1, stop) as Matrix;
-            Matrix mask = view.PullInput(this, 2, stop) as Matrix;
-            if (stop != null && stop.StopRequested) return null;
+                Matrix level = view.PullInput(this, 1, stop) as Matrix;
+                Matrix mask = view.PullInput(this, 2, stop) as Matrix;
+                if (stop != null && stop.StopRequested) return null;
 
-            // No water described means no bank to cut. Passing the terrain through is
-            // the honest answer - a half-wired seat must not deform anything.
-            if (level == null || mask == null)
-                return margin > 0 ? TileWindows.Crop(src, tile, margin) : new Matrix(src);
+                // No water described means no bank to cut. Passing the terrain through is
+                // the honest answer - a half-wired seat must not deform anything.
+                if (level == null || mask == null)
+                {
+                    Matrix passthrough = margin > 0 ? TileWindows.Crop(src, tile, margin) : new Matrix(src);
+                    tile.TrackProductMemory(passthrough);
+                    return passthrough;
+                }
 
-            System.Func<bool> cancel = null;
-            if (stop != null) cancel = delegate { return stop.StopRequested; };
+                System.Func<bool> cancel = null;
+                if (stop != null) cancel = delegate { return stop.StopRequested; };
 
-            int resX = src.rect.size.x;
-            int resZ = src.rect.size.z;
+                int resX = src.rect.size.x;
+                int resZ = src.rect.size.z;
 
-            float[] seated = WaterBankSeat.Apply(src.arr, level.arr, mask.arr,
-                                                 resX, resZ, src.PixelSize.x,
-                                                 benchWidth, skirtWidth,
-                                                 minDepth, strength, cancel);
+                float[] seated = WaterBankSeat.Apply(src.arr, level.arr, mask.arr,
+                                                     resX, resZ, src.PixelSize.x,
+                                                     benchWidth, skirt,
+                                                     minDepth, strength,
+                                                     src.worldHeight > 1e-3f ? src.worldHeight : 600f,
+                                                     bankSlope, maxRaiseMetres, cancel);
 
-            if (stop != null && stop.StopRequested) return null;
+                if (stop != null && stop.StopRequested) return null;
 
-            Matrix dst = src.Blank();
-            System.Array.Copy(seated, dst.arr, dst.arr.Length);
+                Matrix dst = src.Blank();
+                System.Array.Copy(seated, dst.arr, dst.arr.Length);
+                // UC-T03-03: seat the same declared water on reference ground before cropping;
+                // otherwise this specialized writer discards river relief downstream of a seat.
+                if (src.trenchReference != null)
+                {
+                    float[] referenceSeated = WaterBankSeat.Apply(src.trenchReference.arr, level.arr, mask.arr,
+                        resX, resZ, src.PixelSize.x, benchWidth, skirt, minDepth, strength,
+                        src.worldHeight > 1e-3f ? src.worldHeight : 600f, bankSlope, maxRaiseMetres, cancel);
+                    if (stop != null && stop.StopRequested) return null;
+                    dst.trenchReference = new Matrix(src.rect, referenceSeated) {
+                        worldPos = src.worldPos, worldSize = src.worldSize, worldHeight = src.worldHeight };
+                }
 
-            return margin > 0 ? TileWindows.Crop(dst, tile, margin) : dst;
+                Matrix result = margin > 0 ? TileWindows.Crop(dst, tile, margin) : dst;
+                tile.TrackProductMemory(result); // UC repair 29: keep seated ground/reference, release completed halo caches.
+                return result;
+            }
+            finally { if (!ReferenceEquals(view, tile)) tile.RetireMemoryView(view); }
         }
 
         /// <summary>Metres one heightmap pixel of this chunk covers.</summary>
@@ -831,8 +986,8 @@ namespace UniverseCreator.Nodes.Selectors
 
             // Throughflow is a smooth quantity, so it blends. The ponded surface is a
             // water level, so it takes the lowest of its neighbours - see WorldDrainage.
-            float[] accum = solve.ReadAtChunk(solve.accum, dst, WorldRead.Bilinear);
-            float[] filled = solve.ReadAtChunk(solve.filled, dst, WorldRead.Minimum);
+            float[] accum = solve.ReadAtChunk(solve.accum, dst, WorldRead.Bilinear, stop);
+            float[] filled = solve.ReadAtChunk(solve.filled, dst, WorldRead.Minimum, stop);
             if (stop != null && stop.StopRequested) return null;
 
             Matrix slopes = MatrixOperations.SlopeAngles(src);
@@ -966,7 +1121,7 @@ namespace UniverseCreator.Nodes.Selectors
 
                 if (solve != null)
                 {
-                    accum = solve.ReadAtChunk(solve.accum, m, WorldRead.Bilinear);
+                    accum = solve.ReadAtChunk(solve.accum, m, WorldRead.Bilinear, stop);
                     canyonCells = solve.CellsForArea(canyonCatchmentArea);
                     if (stop != null && stop.StopRequested) return;
                 }
@@ -1098,6 +1253,17 @@ namespace UniverseCreator.Nodes.Selectors
             Matrix paint = GetInputMatrix(tile, 1, stop);
             if (stop != null && stop.StopRequested) return null;
 
+            // UC-T03-03: the swamp's detection/flattening must also transform reference
+            // ground, so only the remaining river relief survives terminal composition.
+            Matrix result = GenerateSwamp(src, paint, outputIndex, stop);
+            if (result != null && outputIndex != 1 && src.trenchReference != null &&
+                (stop == null || !stop.StopRequested))
+                result.trenchReference = GenerateSwamp(src.trenchReference, paint, 0, stop);
+            return result;
+        }
+
+        private Matrix GenerateSwamp(Matrix src, Matrix paint, int outputIndex, StopToken stop)
+        {
             int resX = src.rect.size.x;
             int resZ = src.rect.size.z;
 

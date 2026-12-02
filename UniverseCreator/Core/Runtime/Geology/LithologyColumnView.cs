@@ -40,7 +40,7 @@ namespace UniverseCreator.Geology
         /// sits at zero. This is exactly the term <see cref="GeologicStructure.BedTopElevationM"/> subtracts.</summary>
         public static float DepthBelowTopM(LithologyProfile profile, int unitIndex)
         {
-            if (profile == null) return 0f;
+            if (ReferenceEquals(profile, null)) return 0f; // UC-T01-06: worker-safe copied profile access.
             float sumAbove = 0f;
             int count = profile.UnitCount;
             for (int k = unitIndex + 1; k < count; k++)
@@ -55,7 +55,7 @@ namespace UniverseCreator.Geology
         /// bed top above the base of the column. The basement (index 0) contributes its own thickness.</summary>
         public static float CumulativeFromBottomM(LithologyProfile profile, int unitIndex)
         {
-            if (profile == null) return 0f;
+            if (ReferenceEquals(profile, null)) return 0f; // UC-T01-06: worker-safe copied profile access.
             float sum = 0f;
             int count = profile.UnitCount;
             for (int k = 0; k <= unitIndex && k < count; k++)
@@ -70,7 +70,7 @@ namespace UniverseCreator.Geology
         /// so the drawer can label each row as it stacks them oldest at the bottom. Empty for a null/empty profile.</summary>
         public static float[] DepthsBelowTop(LithologyProfile profile)
         {
-            int count = profile != null ? profile.UnitCount : 0;
+            int count = !ReferenceEquals(profile, null) ? profile.UnitCount : 0; // UC-T01-06: worker-safe copied profile access.
             var depths = new float[count];
             for (int i = 0; i < count; i++) depths[i] = DepthBelowTopM(profile, i);
             return depths;

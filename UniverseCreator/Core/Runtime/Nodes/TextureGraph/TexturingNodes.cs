@@ -131,6 +131,10 @@ namespace UniverseCreator.Nodes.Texturing
     [System.Serializable]
     public class NormalMapLayerNode : TextureNode
     {
+        /// <summary>UC-T07-10: native references/upload are main-thread only; inline packing consumes readable CPU data.</summary>
+        public override NodeExecutionDomain ExecutionDomain { get { return NodeExecutionDomain.MainThread; } }
+        /// <summary>UC-T02-05: prepacked descriptors and readable inline masks work without a graphics device.</summary>
+        public override bool HasCpuFallback => true;
         public override string NodeName { get { return "Normal Map Layer"; } }
         public override string Tooltip
         {
@@ -183,8 +187,15 @@ namespace UniverseCreator.Nodes.Texturing
         [Tooltip("Override the layer tiling. Leave at zero to inherit the layer's own.")]
         public Vector2 tileSizeMetresOverride = Vector2.zero;
 
+        /// <summary>UC-T07-10: copies a layer and attaches borrowed normals/prepacked masks or an owned readable-channel pack on the main thread.</summary>
+        /// <param name="outputIndex">The sole layer output, zero.</param>
+        /// <param name="tile">Bound evaluation/native owner for wired layers/maps and generated packed masks.</param>
+        /// <param name="stop">Optional cooperative cancellation checked by input pulls and packing.</param>
+        /// <returns>An independent layer description; native resource ownership remains with its captured tile or imported asset.</returns>
+        /// <exception cref="System.InvalidOperationException">Called on a worker, an inline channel is unreadable, or memory admission fails.</exception>
         public override object Generate(int outputIndex, TileData tile, StopToken stop)
         {
+            GraphExecutionGuard.RequireMainThread("Normal/mask layer references"); // UC-T07-10: direct calls cannot compare or read native texture inputs on workers.
             LayerProduct upstream = GetInputLayer(tile, 0, stop);
 
             // An unconnected Layer input still produces a layer rather than null.
@@ -215,7 +226,7 @@ namespace UniverseCreator.Nodes.Texturing
                 TextureRef packed = MaskMapPackerNode.PackMask(
                     metallicMap, ambientOcclusionMap, heightDisplacementMap, roughnessMap,
                     0f, 1f, 0.5f, 0.5f,
-                    roughnessIsSmoothness, maskResolution, stop);
+                    roughnessIsSmoothness, maskResolution, stop, tile); // UC-T02-06: inline packing shares the evaluation's native owner.
                 if (packed != null) layer.mask = packed;
             }
 
@@ -368,6 +379,9 @@ namespace UniverseCreator.Nodes.Texturing
             LayerProduct layer = upstream != null ? upstream.Copy() : new LayerProduct();
 
             layer.triplanarOnSlopes = true;
+            TextureImageSampling.RequireFinite(projectionScaleMetres); TextureImageSampling.RequireFinite(sharpness); // UC-T07-11: reject NaN before shader parameter publication.
+            if (projectionScaleMetres <= 0) throw new System.ArgumentException("Triplanar tile scale must be positive world metres.");
+            layer.triplanarSharpness = SafeSharpness;
 
             // Triplanar reads world position directly, so the layer's own UV
             // tiling no longer applies to it. Recording the projection scale in
@@ -528,13 +542,21 @@ namespace UniverseCreator.Nodes.Texturing
     [System.Serializable]
     public class TextureSplatNode : TextureNode
     {
+        // UC-T07-11: append membership inputs; saved layer wire indices remain 0…3.
+        private static readonly Port[] Inputs =
+        {
+            new Port("Layer R", PortType.Layer, PortDirection.Input), new Port("Layer G", PortType.Layer, PortDirection.Input),
+            new Port("Layer B", PortType.Layer, PortDirection.Input), new Port("Layer A", PortType.Layer, PortDirection.Input),
+            new Port("Membership R (0..1)", PortType.Matrix, PortDirection.Input), new Port("Membership G (0..1)", PortType.Matrix, PortDirection.Input),
+            new Port("Membership B (0..1)", PortType.Matrix, PortDirection.Input), new Port("Membership A (0..1)", PortType.Matrix, PortDirection.Input)
+        };
         public override string NodeName { get { return "Texture Splat"; } }
         public override string Tooltip
         {
             get { return "Four layers in control-map channel order: R, G, B, A."; }
         }
 
-        public override Port[] GetInputs() { return TexturePorts.FourLayerIn; }
+        public override Port[] GetInputs() { return Inputs; }
         public override Port[] GetOutputs() { return TexturePorts.SplatOut; }
 
         [Tooltip("Height blending between these layers. Needs mask maps with a height channel.")]
@@ -543,14 +565,23 @@ namespace UniverseCreator.Nodes.Texturing
         [Tooltip("Width of the height-blend transition band. Ignored unless Height Blend is on.")]
         public float heightTransition = 0.2f;
 
+        /// <summary>UC-T07-11: captures up to four material layers and optional independent spatial membership for later explicit Apply.</summary>
+        /// <param name="outputIndex">Sole Splat output, zero.</param>
+        /// <param name="tile">Evaluation tile; membership maps use their own world-metre coordinates.</param>
+        /// <param name="stop">Optional cooperative cancellation token.</param>
+        /// <returns>Borrowed layer/map description; no native terrain or texture is mutated.</returns>
+        /// <exception cref="System.ArgumentException">Membership is connected without its material layer.</exception>
         public override object Generate(int outputIndex, TileData tile, StopToken stop)
         {
+            GraphExecutionGuard.Require(this, ExecutionDomain, HasCpuFallback);
             SplatProduct splat = new SplatProduct();
 
             for (int i = 0; i < 4; i++)
             {
                 LayerProduct layer = GetInputLayer(tile, i, stop);
                 if (layer != null) splat.layers[i] = layer;
+                splat.coverage[i] = GetInputMap(tile, i + 4, stop);
+                if (splat.coverage[i] != null && layer == null) throw new System.ArgumentException("Connect a material layer for each authored membership map.");
             }
 
             splat.heightBlend = heightBlend;

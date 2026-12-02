@@ -59,7 +59,7 @@ namespace UniverseCreator.Editor
         //  WATER MENU
         // =====================================================================
         //
-        //  These four are the only way water appears in a scene by hand, and they
+        //  These entries are the only way water appears in a scene by hand, and they
         //  are the reason nothing creates water on its own. A project that wants
         //  no water never opens this menu and never gets any: the graph's water
         //  output nodes are opt-in too, so with neither, the water code does not
@@ -71,7 +71,7 @@ namespace UniverseCreator.Editor
         //
         //  The presets themselves live in SpawnWater rather than in the menu
         //  callbacks, because the Water System Manager's inspector offers the same
-        //  four buttons. Two copies of "what an ocean starts as" drift apart the
+        //  buttons. Two copies of "what an ocean starts as" drift apart the
         //  first time one of them is tuned.
 
         [MenuItem("GameObject/3D Object/Universe Creator/Water/Ocean", false, 30)]
@@ -79,6 +79,9 @@ namespace UniverseCreator.Editor
 
         [MenuItem("GameObject/3D Object/Universe Creator/Water/Lake", false, 31)]
         private static void CreateLakeMenu() { SpawnWater(WaterPreset.Lake, null); }
+
+        [MenuItem("GameObject/3D Object/Universe Creator/Water/River", false, 32)]
+        private static void CreateRiverMenu() { SpawnWater(WaterPreset.River, null); }
 
         [MenuItem("GameObject/3D Object/Universe Creator/Water/Pool", false, 33)]
         private static void CreatePoolMenu() { SpawnWater(WaterPreset.Pool, null); }
@@ -109,6 +112,7 @@ namespace UniverseCreator.Editor
             switch (preset)
             {
                 case WaterPreset.Lake: body = PresetLake(parentOverride); break;
+                case WaterPreset.River: body = PresetRiver(parentOverride); break;
                 case WaterPreset.Pool: body = PresetPool(parentOverride); break;
                 case WaterPreset.Swamp: body = PresetSwamp(parentOverride); break;
                 default: body = PresetOcean(parentOverride); break;
@@ -260,6 +264,17 @@ namespace UniverseCreator.Editor
             body.SeedOutline(12);
             body.SnapCourseToGround();
 
+            return body;
+        }
+
+        private static UCWaterBody PresetRiver(Transform parentOverride)
+        {
+            UCWaterBody body = CreateWaterBody("River", WaterBodyKind.River,
+                                               UCWaterBody.ShapeMode.RiverSpline, parentOverride);
+
+            WaterPresets.ApplyDefaults(body);
+
+            // UC-T04-05B: the first click owns the source; a preset must not invent a course.
             return body;
         }
 
@@ -558,8 +573,9 @@ namespace UniverseCreator.Editor
 
             new SystemChild("ChunkManager",     typeof(ChunkManager)),
 
-            new SystemChild("RoadCityMasterLinker", typeof(RoadCityMasterLinker),
-                            "RoadMasterLinker"),   // Module 6 bridge; legacy alias per RM-00
+            // PLG-5: the RoadCityMasterLinker child was removed. An external system no longer
+            // attaches as a hierarchy child; it connects through the plugin contract
+            // (UCPluginRegistry) and shows in Window > Universe Creator > Connected Plugins.
         };
 
         /// <summary>
@@ -624,13 +640,9 @@ namespace UniverseCreator.Editor
             // older version may have the manager but not the map.
             cm.EnsureSliceMap();
 
-            // Wired here rather than left for the user to drag: the linker is useless
-            // until it knows which world it answers height queries for, and there is
-            // exactly one candidate at this point. Filling a null rather than
-            // redirecting a linker that already points somewhere.
-            RoadCityMasterLinker linker =
-                child[IndexOf(typeof(RoadCityMasterLinker))].GetComponent<RoadCityMasterLinker>();
-            if (linker.universeCreator == null) linker.universeCreator = creator;
+            // PLG-5: no linker to wire. An external system connects through the plugin contract,
+            // which hands it the world via UCPluginContext at bake time rather than through a
+            // serialized component reference set here.
 
             return attached;
         }
@@ -811,6 +823,15 @@ namespace UniverseCreator.Editor
             TextureGraphWindow.OpenWindow();
         }
 
+        [MenuItem("Window/Universe Creator/Vegetation Graph", false, 2010)] // UC-T05-03: keep window-menu ownership centralized.
+        private static void OpenVegetationGraphWindow()
+        {
+            VegetationGraphWindow.OpenWindow();
+        }
+
+        [MenuItem("Window/Universe Creator/Lighting Graph", false, 2011)] // UC-T05-04: centralized menu, shared companion window.
+        private static void OpenLightingGraphWindow() => LightingGraphWindow.OpenWindow();
+
         [MenuItem("Window/Universe Creator/World Settings", false, 2002)]
         private static void OpenWorldSettingsWindow()
         {
@@ -928,7 +949,7 @@ namespace UniverseCreator.Editor
                                "New worlds regenerate when a setting is committed.");
                     PrefToggle(PrefBuildHierarchy, "Build Full Hierarchy",
                                "Create the Terrain / Water / Vegetation / Weather / Lighting / " +
-                               "ChunkManager / RoadCityMasterLinker children. Off gives a bare root.");
+                               "ChunkManager children. Off gives a bare root.");
 
                     EditorGUILayout.Space(12);
 

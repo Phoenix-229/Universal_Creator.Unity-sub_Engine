@@ -43,11 +43,28 @@ namespace UniverseCreator.TerrainSystem.Lighting
         /// </summary>
         public IrradianceGrid(Vector2 originXZ, float regionMetresX, float regionMetresZ,
                               Func<float, float, float> terrainHeightAt)
+            : this(originXZ, regionMetresX, regionMetresZ,
+                   LightingConstants.IrradianceProbeSpacingM,
+                   LightingConstants.IrradianceVerticalSpacingM,
+                   LightingConstants.IrradianceVerticalLevels, terrainHeightAt)
+        {
+        }
+
+        /// <summary>
+        /// As above, but with the authored horizontal spacing, vertical spacing and level
+        /// count supplied by the caller - the overload the lighting manager uses so the
+        /// grid honours the LightingSettings.probeSpacing dial (scaled by the resolved tier)
+        /// rather than only the module default. A coarser spacing lays fewer columns, which
+        /// is how a lower tier spends fewer probes over the same world.
+        /// </summary>
+        public IrradianceGrid(Vector2 originXZ, float regionMetresX, float regionMetresZ,
+                              float spacingMetres, float verticalSpacingMetres, int levels,
+                              Func<float, float, float> terrainHeightAt)
         {
             this.originXZ = originXZ;
-            spacingM = LightingConstants.IrradianceProbeSpacingM;
-            verticalSpacingM = LightingConstants.IrradianceVerticalSpacingM;
-            dimY = Mathf.Max(1, LightingConstants.IrradianceVerticalLevels);
+            spacingM = spacingMetres > 0f ? spacingMetres : LightingConstants.IrradianceProbeSpacingM;
+            verticalSpacingM = verticalSpacingMetres > 0f ? verticalSpacingMetres : LightingConstants.IrradianceVerticalSpacingM;
+            dimY = Mathf.Max(1, levels);
             dimX = ProbesAcross(regionMetresX, spacingM);
             dimZ = ProbesAcross(regionMetresZ, spacingM);
 
@@ -79,6 +96,17 @@ namespace UniverseCreator.TerrainSystem.Lighting
             return y * (dimX * dimZ) + z * dimX + x;
         }
 
+        /// <summary>The inverse of <see cref="Index"/>: recover (x, y, z) from a flat index,
+        /// so a round-robin fill can step one probe at a time without tracking three counters.</summary>
+        public void ToXYZ(int flat, out int x, out int y, out int z)
+        {
+            int layer = dimX * dimZ;
+            y = flat / layer;
+            int rem = flat - y * layer;
+            z = rem / dimX;
+            x = rem - z * dimX;
+        }
+
         /// <summary>The world position of probe (x, y, z): the column's lattice point,
         /// lifted from the terrain height under it by the level and vertical spacing.</summary>
         public Vector3 WorldPosition(int x, int y, int z)
@@ -93,6 +121,19 @@ namespace UniverseCreator.TerrainSystem.Lighting
         public float ColumnBaseY(int x, int z)
         {
             return columnBaseY[z * dimX + x];
+        }
+
+        /// <summary>Updates one existing column during a budgeted refill without reallocating the grid; invalid coordinates/heights return false.</summary>
+        /// <param name="x">Column X index in [0, dimX).</param>
+        /// <param name="z">Column Z index in [0, dimZ).</param>
+        /// <param name="heightMetres">Finite accepted world-space ground height in metres.</param>
+        /// <returns>True only when the stored height changed; main-thread grid owner must reupload its base-height texture.</returns>
+        internal bool RefreshColumnHeight(int x, int z, float heightMetres)
+        {
+            if (x < 0 || x >= dimX || z < 0 || z >= dimZ || float.IsNaN(heightMetres) || float.IsInfinity(heightMetres)) return false;
+            int index = z * dimX + x;
+            if (columnBaseY[index] == heightMetres) return false;
+            columnBaseY[index] = heightMetres; return true; // UC-T08-12: same-run terrain publication drains through the existing probe budget.
         }
 
         public int ProbeCount { get { return probes.Length; } }

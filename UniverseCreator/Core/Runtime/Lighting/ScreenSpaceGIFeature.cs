@@ -70,14 +70,14 @@ namespace UniverseCreator.TerrainSystem.Lighting
         public const string ShaderName = "Hidden/UniverseCreator/SSGI";
 
         private Material m_Material;
-        private ScreenSpaceGIPass m_Pass;
+        private LightingCameraPasses<ScreenSpaceGIPass> m_Passes;
 
         public override void Create()
         {
-            m_Pass = new ScreenSpaceGIPass();
+            m_Passes?.Dispose(); // UC-T08-11: recreate without leaking the previous camera buffers.
+            m_Passes = new LightingCameraPasses<ScreenSpaceGIPass>(() => new ScreenSpaceGIPass { renderPassEvent = RenderPassEvent.BeforeRenderingTransparents }, () => this != null && isActive);
             // After opaque colour exists (we sample it as the bounce source) but
             // before transparents, so transparent surfaces are lit by the result.
-            m_Pass.renderPassEvent = RenderPassEvent.BeforeRenderingTransparents;
             TryLoadMaterial();
         }
 
@@ -88,16 +88,22 @@ namespace UniverseCreator.TerrainSystem.Lighting
             ref CameraData cam = ref renderingData.cameraData;
             if (cam.cameraType == CameraType.Preview || cam.cameraType == CameraType.Reflection) return;
 
-            m_Pass.Setup(m_Material, settings);
-            renderer.EnqueuePass(m_Pass);
+            var pass = m_Passes?.For(cam.camera); if (pass == null) return;
+            var lighting = pass.LightingFor(cam.camera);
+            if (lighting == null || !lighting.isActiveAndEnabled || !lighting.lightingEnabled || !lighting.ResolvedTierSettings.screenSpaceGI)
+            { pass.Dispose(); return; } // UC-T08-12: low/medium use existing ambient/grid paths; reuse managed pass without per-frame allocation.
+            pass.Setup(m_Material, settings, lighting.settings, lighting.ResolvedTierSettings.ssgiSampleCount);
+            renderer.EnqueuePass(pass);
         }
 
         protected override void Dispose(bool disposing)
         {
-            m_Pass?.Dispose();
+            m_Passes?.Dispose(); m_Passes = null;
             CoreUtils.Destroy(m_Material);
             m_Material = null;
         }
+
+        private void OnDisable() => Dispose(); // UC-T08-11: asset unload/destruction also releases subscribed owners.
 
         private bool TryLoadMaterial()
         {
@@ -114,7 +120,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
         /// accumulated indirect across frames and is reprojected through last frame's
         /// view-projection; a depth mismatch on reprojection rejects it for that pixel.
         /// </summary>
-        private sealed class ScreenSpaceGIPass : ScriptableRenderPass
+        private sealed class ScreenSpaceGIPass : ScriptableRenderPass, System.IDisposable
         {
             private Material m_Material;
             private int m_SampleCount = 8;
@@ -129,6 +135,8 @@ namespace UniverseCreator.TerrainSystem.Lighting
             private int m_Cur;
             private bool m_HistoryValid;
             private Matrix4x4 m_PrevViewProj = Matrix4x4.identity;
+            private readonly LightingHistoryKey historyKey = new LightingHistoryKey();
+            internal UCLightingSystemManager LightingFor(Camera camera) => historyKey.LightingFor(camera);
 
             private static readonly int s_Params      = Shader.PropertyToID("_UCSSGIParams");
             private static readonly int s_HalfTexel    = Shader.PropertyToID("_UCSSGIHalfTexel");
@@ -138,11 +146,11 @@ namespace UniverseCreator.TerrainSystem.Lighting
             private static readonly int s_HistoryTex   = Shader.PropertyToID("_UCSSGIHistory");
             private static readonly int s_GITex        = Shader.PropertyToID("_UCSSGIResult");
 
-            public void Setup(Material material, Settings s)
+            public void Setup(Material material, Settings s, LightingSettings authored, int tierSamples)
             {
                 m_Material      = material;
-                m_SampleCount   = Mathf.Clamp(s.ssgiSampleCount, 1, 16);
-                m_TemporalWeight = Mathf.Clamp(s.ssgiTemporalWeight, 0f, 0.98f);
+                m_SampleCount   = Mathf.Clamp(Mathf.Min(Mathf.Min(s.ssgiSampleCount, authored.ssgiSampleCount), tierSamples), 1, 16);
+                m_TemporalWeight = Mathf.Clamp(authored.ssgiTemporalWeight, 0f, 0.98f);
                 m_MarchDistance = Mathf.Clamp(s.marchDistance, 1f, 30f);
                 m_Intensity     = Mathf.Clamp(s.intensity, 0f, 2f);
 
@@ -201,6 +209,9 @@ namespace UniverseCreator.TerrainSystem.Lighting
                 if (!color.IsValid() || !depth.IsValid()) return;   // no-op: grid alone lights the frame
 
                 RenderTextureDescriptor camDesc = cameraData.cameraTargetDescriptor;
+                if (camDesc.dimension != TextureDimension.Tex2D || camDesc.volumeDepth > 1) return; // UC-T08-11: retain grid lighting on unverified XR view contracts.
+                if (historyKey.Changed(cameraData.camera, camDesc, cameraData.camera.nonJitteredProjectionMatrix, Time.frameCount,
+                    new Vector4(m_SampleCount, m_MarchDistance, m_Intensity, m_TemporalWeight))) m_HistoryValid = false;
                 int halfW = Mathf.Max(1, camDesc.width  / 2);
                 int halfH = Mathf.Max(1, camDesc.height / 2);
 

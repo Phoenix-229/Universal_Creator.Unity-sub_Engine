@@ -56,6 +56,7 @@ Shader "Hidden/UniverseCreator/SSR"
         TEXTURE2D_X(_UCSSRTrace);     // pass 0 output  (rgb=reflected radiance, a=eye depth)
         TEXTURE2D_X(_UCSSRHistory);   // previous-frame accumulated result
         TEXTURE2D_X(_UCSSRResult);    // pass 1 output = this frame's accumulated result
+        TEXTURE2D_X(_UCSSRSurface);   // material pass: r=roughness, g=wet/puddle coverage; unregistered surfaces clear to zero
 
         // Reversed-Z aware sky test: the far plane reads 0 (reversed) or 1 (classic).
         bool UCSkyDepth(float rawDepth)
@@ -67,13 +68,11 @@ Shader "Hidden/UniverseCreator/SSR"
         #endif
         }
 
-        // Per-pixel roughness proxy. URP's DepthNormals prepass packs perceptual smoothness in
-        // the normals-texture alpha; roughness is its complement. Where nothing is packed the
-        // read is degenerate and the maxRoughness cutoff still gates the pixel out.
-        float UCSceneRoughness(float2 uv)
+        // UC midday repair: URP normals contain no material smoothness. Point sampling keeps
+        // a dry pixel ineligible even beside a wet surface or a reprojected bright reflection.
+        float2 UCSceneReflectionSurface(float2 uv)
         {
-            float smoothness = SAMPLE_TEXTURE2D_X(_CameraNormalsTexture, sampler_CameraNormalsTexture, uv).a;
-            return saturate(1.0 - smoothness);
+            return saturate(SAMPLE_TEXTURE2D_X(_UCSSRSurface, sampler_PointClamp, uv).rg);
         }
 
         // The non-black fallback radiance for a missed ray, in the S-78 order: height-field
@@ -121,9 +120,10 @@ Shader "Hidden/UniverseCreator/SSR"
                 float  eye  = LinearEyeDepth(rawD, _ZBufferParams);
 
                 float maxRough = _UCSSRParams.w;
-                float rough    = UCSceneRoughness(uv);
+                float2 surface = UCSceneReflectionSurface(uv);
+                float rough    = surface.r;
                 // Too rough to hold a sharp reflection -> add nothing; grid+sky already lit it.
-                if (rough > maxRough) return half4(0.0, 0.0, 0.0, eye);
+                if (surface.g <= 0.0 || rough > maxRough) return half4(0.0, 0.0, 0.0, eye);
 
                 float3 camPos = GetCameraPositionWS();
                 float3 V = normalize(camPos - wpos);
@@ -289,6 +289,11 @@ Shader "Hidden/UniverseCreator/SSR"
                 float rawD = SampleSceneDepth(uv);
                 if (UCSkyDepth(rawD)) return half4(0.0, 0.0, 0.0, 0.0);   // adds nothing to sky
 
+                // UC midday repair: gate at full resolution too; half-res filtering/history
+                // must never spill a wet reflection onto the neighbouring dry material.
+                float2 surface = UCSceneReflectionSurface(uv);
+                if (surface.g <= 0.0 || surface.r > _UCSSRParams.w) return half4(0.0, 0.0, 0.0, 0.0);
+
                 // Fresnel weight: grazing views reflect strongly, head-on barely. The reflection
                 // that was skipped (too rough) is zero here, so the composite is a pass-through.
                 float3 n = normalize(SampleSceneNormals(uv));
@@ -297,7 +302,7 @@ Shader "Hidden/UniverseCreator/SSR"
                 float  fresnel = UCFresnelWater(saturate(dot(n, V)));
 
                 float3 refl = SAMPLE_TEXTURE2D_X(_UCSSRResult, sampler_LinearClamp, uv).rgb;
-                return half4(refl * (_UCSSRParams.y * fresnel), 0.0);
+                return half4(refl * (_UCSSRParams.y * fresnel * surface.g), 0.0);
             }
             ENDHLSL
         }

@@ -38,6 +38,14 @@ namespace UniverseCreator.TerrainSystem.Lighting
     /// </summary>
     public struct LightingTierSettings
     {
+        /// <summary>UC-T08-08: maximum cloud sheets drawn per sky pixel, 1 low / 2 medium / 3 high or ultra.</summary>
+        public int cloudLayerCount;
+        /// <summary>UC-T08-08: square RGBA32 cloud-noise edge, 64/128/256 texels, shared by this world's views.</summary>
+        public int cloudNoiseResolution;
+        /// <summary>UC-T08-08: hard native particle limit per pooled camera emitter, 512/1024/2048/4096.</summary>
+        public int precipitationParticleLimit;
+        /// <summary>UC-T08-08: allows the existing two extra cloud self-shadow reads on high/ultra; lower tiers use sky fill.</summary>
+        public bool cloudSelfShadows;
         // The T1.5 rung (§ 8.14): multi-bounce, sky visibility, bent normal and foliage
         // colour bleed. All four are computed CPU-side (the probe fill and bake) and read
         // shader-side - NONE of them turns on a renderer feature - so the whole rung runs
@@ -111,6 +119,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
                 case AdaptiveQuality.QualityTier.Ultra:   // flagship
                     return new LightingTierSettings
                     {
+                        cloudLayerCount = 3, cloudNoiseResolution = 256, precipitationParticleLimit = 4096, cloudSelfShadows = true,
                         multiBounce = true, skyVisibility = true, bentNormal = true, foliageBleed = true,
                         envReflectionStrength = 1.0f,
                         screenSpaceGI = true,  ssgiSampleCount = 8,  contactShadows = true,
@@ -123,6 +132,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
                 case AdaptiveQuality.QualityTier.High:
                     return new LightingTierSettings
                     {
+                        cloudLayerCount = 3, cloudNoiseResolution = 256, precipitationParticleLimit = 2048, cloudSelfShadows = true,
                         multiBounce = true, skyVisibility = true, bentNormal = true, foliageBleed = true,
                         envReflectionStrength = 1.0f,
                         screenSpaceGI = true,  ssgiSampleCount = 6,  contactShadows = true,
@@ -134,6 +144,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
                 case AdaptiveQuality.QualityTier.Medium:  // mid-range == Mobile High: the T1.5 rung
                     return new LightingTierSettings
                     {
+                        cloudLayerCount = 2, cloudNoiseResolution = 128, precipitationParticleLimit = 1024, cloudSelfShadows = false,
                         multiBounce = true, skyVisibility = true, bentNormal = true, foliageBleed = true,
                         envReflectionStrength = 1.0f,
                         screenSpaceGI = false, ssgiSampleCount = 4,  contactShadows = true,
@@ -145,6 +156,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
                 default:                                  // Low == T0/T1: analytic ambient + plain grid
                     return new LightingTierSettings
                     {
+                        cloudLayerCount = 1, cloudNoiseResolution = 64, precipitationParticleLimit = 512, cloudSelfShadows = false,
                         multiBounce = false, skyVisibility = false, bentNormal = false, foliageBleed = false,
                         envReflectionStrength = 1.0f,
                         screenSpaceGI = false, ssgiSampleCount = 4,  contactShadows = false,

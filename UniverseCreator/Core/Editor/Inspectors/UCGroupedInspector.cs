@@ -93,11 +93,19 @@ namespace UniverseCreator.Editor.Inspectors
 
             serialized.Update();
 
-            HashSet<string> listed = new HashSet<string>();
+            // Built once, up front, from the group table alone - NOT accumulated as the
+            // groups draw. That matters twice. It is what lets a collapsed group still
+            // claim its fields without each drawing path having to remember to (the bug
+            // the old accumulate-while-drawing version had to carry a comment about), and
+            // it is what lets the self-test ask the same question headlessly: "given these
+            // groups, what would fall through to Unlisted" has one definition, used by the
+            // inspector and the gate, so a green gate cannot mean something different from
+            // what the author sees.
+            HashSet<string> listed = ListedFieldNames(groups);
 
             for (int g = 0; g < groups.Length; g++)
             {
-                DrawGroup(serialized, prefsKey, accent, groups[g], listed);
+                DrawGroup(serialized, prefsKey, accent, groups[g]);
             }
 
             DrawUnlisted(serialized, prefsKey, listed);
@@ -105,9 +113,56 @@ namespace UniverseCreator.Editor.Inspectors
             serialized.ApplyModifiedProperties();
         }
 
+        /// <summary>
+        /// Every field name the group table accounts for. The single definition of "listed",
+        /// shared by the inspector and by the self-test's census of ungrouped fields.
+        /// </summary>
+        internal static HashSet<string> ListedFieldNames(UCFieldGroup[] groups)
+        {
+            HashSet<string> listed = new HashSet<string>();
+            if (groups == null) return listed;
+
+            for (int g = 0; g < groups.Length; g++)
+            {
+                string[] fields = groups[g].fields;
+                if (fields == null) continue;
+                for (int i = 0; i < fields.Length; i++) listed.Add(fields[i]);
+            }
+
+            return listed;
+        }
+
+        /// <summary>
+        /// The visible serialized properties no group accounts for - what the amber "Unlisted"
+        /// section shows. Pure: it walks the SerializedObject and touches no GUI, so the
+        /// self-test can call it headless, where the editor skin is not safe to touch.
+        ///
+        /// `NextVisible` is the right iterator and also the honest one: it skips
+        /// [HideInInspector] fields, so a field deliberately hidden is not reported as
+        /// ungrouped, while every field an author can actually see is.
+        /// </summary>
+        internal static List<SerializedProperty> CollectUnlisted(SerializedObject serialized,
+                                                                 HashSet<string> listed)
+        {
+            List<SerializedProperty> extras = new List<SerializedProperty>();
+            if (serialized == null) return extras;
+
+            SerializedProperty p = serialized.GetIterator();
+            bool enterChildren = true;
+            while (p.NextVisible(enterChildren))
+            {
+                enterChildren = false;
+                if (p.name == "m_Script") continue;
+                if (listed != null && listed.Contains(p.name)) continue;
+
+                extras.Add(p.Copy());
+            }
+
+            return extras;
+        }
+
         private static void DrawGroup(SerializedObject serialized, string prefsKey,
-                                      Color accent, UCFieldGroup group,
-                                      HashSet<string> listed)
+                                      Color accent, UCFieldGroup group)
         {
             // A declared group reads grey rather than the component's accent, so
             // the eye can sort live from not-live without reading a word of it.
@@ -124,9 +179,8 @@ namespace UniverseCreator.Editor.Inspectors
 
             if (!next)
             {
-                // Still claim the names, or a collapsed group would push every one
-                // of its fields into Unlisted.
-                for (int i = 0; i < group.fields.Length; i++) listed.Add(group.fields[i]);
+                // Nothing to claim here: ListedFieldNames already accounted for every
+                // field in every group, open or not, before the first one drew.
                 return;
             }
 
@@ -150,7 +204,6 @@ namespace UniverseCreator.Editor.Inspectors
                 for (int i = 0; i < group.fields.Length; i++)
                 {
                     string name = group.fields[i];
-                    listed.Add(name);
 
                     SerializedProperty p = serialized.FindProperty(name);
                     if (p == null)
@@ -182,21 +235,9 @@ namespace UniverseCreator.Editor.Inspectors
         private static void DrawUnlisted(SerializedObject serialized, string prefsKey,
                                          HashSet<string> listed)
         {
-            List<SerializedProperty> extras = null;
+            List<SerializedProperty> extras = CollectUnlisted(serialized, listed);
 
-            SerializedProperty p = serialized.GetIterator();
-            bool enterChildren = true;
-            while (p.NextVisible(enterChildren))
-            {
-                enterChildren = false;
-                if (p.name == "m_Script") continue;
-                if (listed.Contains(p.name)) continue;
-
-                if (extras == null) extras = new List<SerializedProperty>();
-                extras.Add(p.Copy());
-            }
-
-            if (extras == null) return;
+            if (extras.Count == 0) return;
 
             string key = PrefsRoot + prefsKey + ".Unlisted";
             bool open = EditorPrefs.GetBool(key, true);

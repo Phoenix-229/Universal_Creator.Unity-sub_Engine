@@ -28,6 +28,16 @@ namespace UniverseCreator.TerrainSystem.Lighting
     {
         private readonly HashSet<int> dirtySet = new HashSet<int>();
         private readonly List<int> pending = new List<int>();
+        private System.Func<int, float> currentDistance;
+        private readonly System.Comparison<int> compareDistance;
+
+        /// <summary>Creates one main-thread queue; caches its sort delegate so paced drains do not allocate a closure per frame.</summary>
+        public ProbeRefreshScheduler() { compareDistance = CompareDistance; } // UC-T08-12: native owner drives this queue every runtime frame.
+        private int CompareDistance(int a, int b)
+        {
+            int result = currentDistance(a).CompareTo(currentDistance(b));
+            return result != 0 ? result : a.CompareTo(b);
+        }
 
         /// <summary>The number of probes still waiting to be refilled.</summary>
         public int PendingCount { get { return pending.Count; } }
@@ -97,13 +107,9 @@ namespace UniverseCreator.TerrainSystem.Lighting
 
             if (distanceToCamera != null)
             {
-                pending.Sort((a, b) =>
-                {
-                    float da = distanceToCamera(a);
-                    float db = distanceToCamera(b);
-                    int cmp = da.CompareTo(db);
-                    return cmp != 0 ? cmp : a.CompareTo(b);   // index breaks a distance tie
-                });
+                currentDistance = distanceToCamera;
+                pending.Sort(compareDistance);
+                currentDistance = null;
             }
             else
             {

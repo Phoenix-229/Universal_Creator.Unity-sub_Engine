@@ -79,6 +79,16 @@ Shader "UniverseCreator/TerrainLit"
         [HideInInspector] [PerRendererData] _NumLayersCount ("Total Layer Count", Float) = 1.0
 
         // ---- UC control surface. The texture graph writes these. ----
+        // UC-T07-06: reusable layer appearance; clipping adds no keyword variants or extra texture resources.
+        _UC_LayerOpacity ("Layer opacity (RGBA)", Vector) = (1,1,1,1)
+        _UC_LayerAlphaOpacity ("Albedo alpha used as opacity", Vector) = (0,0,0,0)
+        _UC_LayerOcclusion ("Layer occlusion (RGBA)", Vector) = (1,1,1,1)
+        [HDR] _UC_LayerEmission0 ("Layer 0 emission", Color) = (0,0,0,1)
+        [HDR] _UC_LayerEmission1 ("Layer 1 emission", Color) = (0,0,0,1)
+        [HDR] _UC_LayerEmission2 ("Layer 2 emission", Color) = (0,0,0,1)
+        [HDR] _UC_LayerEmission3 ("Layer 3 emission", Color) = (0,0,0,1)
+        [Toggle] _UC_EnableSurfaceClip ("Clip surface opacity", Float) = 0
+        _UC_SurfaceCutoff ("Surface opacity cutoff", Range(0,1)) = 0.5
         //
         // Almost every _Enable* below is a plain float the fragment shader
         // branches on rather than a shader keyword. The reasoning is recorded in
@@ -115,6 +125,9 @@ Shader "UniverseCreator/TerrainLit"
         _SlopeMetallic      ("Slope Metallic", Range(0.0, 1.0)) = 0.0
         _SlopeNormalStrength("Slope Normal Strength", Range(0.0, 4.0)) = 1.0
         _SlopeTriplanarScale("Slope Triplanar Scale (m)", Float) = 6.0
+        // UC-T07-11: runtime sampling changes preserve authored geographic coverage and physical scale.
+        _UCTriplanarSharpness("World Projection Sharpness", Range(1.0, 8.0)) = 4.0
+        [HideInInspector] _UCTextureQuality("Adaptive Texture Sampling", Float) = 0.0
         _CliffRockAltitude     ("Cliff Rock Altitude (m)", Float) = 60.0
         _CliffRockAltitudeRange("Cliff Rock Altitude Range (m)", Float) = 80.0
         _CliffLowAltGrass      ("Cliff Low-Alt Grass Fraction", Range(0.0, 1.0)) = 0.4
@@ -337,6 +350,38 @@ Shader "UniverseCreator/TerrainLit"
             #pragma shader_feature_local_fragment __ _UC_AOMAP_ON
             #pragma shader_feature_local_fragment __ _UC_EMISSION_ON
 
+            #include "UC_TerrainLitInput.hlsl"
+            #include "UC_TerrainLitPasses.hlsl"
+            ENDHLSL
+        }
+
+        // -------------------------------------------------------------------
+        //  UC midday repair: material-owned SSR mask shares terrain surface maths without lighting.
+        // -------------------------------------------------------------------
+        Pass
+        {
+            Name "UCReflectionMask"
+            Tags { "LightMode" = "UCReflectionMask" }
+            ZWrite Off
+            ZTest Equal
+            HLSLPROGRAM
+            #pragma target 3.0
+            #pragma vertex UCTerrainVert
+            #pragma fragment UCTerrainFrag
+            #define UC_REFLECTION_MASK 1
+            #define _METALLICSPECGLOSSMAP 1
+            #define _SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A 1
+            #pragma multi_compile_fragment __ _TERRAIN_INSTANCED_PERPIXEL_NORMAL
+            #pragma multi_compile_instancing
+            #pragma instancing_options assumeuniformscaling nomatrices nolightprobe nolightmap
+            #pragma shader_feature_local_fragment __ _UC_SLOPEBLEND_ON
+            #pragma shader_feature_local_fragment __ _UC_SNOW_ON
+            #pragma shader_feature_local_fragment __ _UC_GRADIENT_ON
+            #pragma shader_feature_local_fragment __ _UC_MUD_ON
+            #pragma shader_feature_local_fragment __ _UC_DETAIL_ON
+            #pragma shader_feature_local_fragment __ _UC_BEACH_ON
+            #pragma shader_feature_local_fragment __ _UC_AOMAP_ON
+            // UC midday repair: _ALPHATEST_ON is already declared once in the shared HLSLINCLUDE.
             #include "UC_TerrainLitInput.hlsl"
             #include "UC_TerrainLitPasses.hlsl"
             ENDHLSL

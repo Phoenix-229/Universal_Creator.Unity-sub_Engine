@@ -72,7 +72,7 @@ namespace UniverseCreator.TerrainSystem
         /// <summary>
         /// Applies the OutputBag from a finished background generation to the given
         /// TerrainData. Writes heightmap, splatmap, holes, and detail layers.
-        /// Returns true if the collider should be rebuilt.
+        /// Returns true if the collider should be rebuilt; UC-T02-01 rejects obsolete/foreign assigned run identities without writes.
         /// </summary>
         public static bool ApplyOutputs(TerrainData data, OutputBag outputs, UniverseCreatorObject settings)
         {
@@ -105,9 +105,49 @@ namespace UniverseCreator.TerrainSystem
                                         TerrainOverrideLayer overrides, Bounds chunkWorldBounds,
                                         float metresPerSample, IReadOnlyList<TerrainShapeRequest> shapeRequests)
         {
-            if (data == null || outputs == null) return false;
+            // UC-T02-04: manual synchronous consumers use the same preparation/upload implementation as the pump.
+            if (!CanApplyOutputs(data, outputs, settings)) return false;
+            // UC-T02-07: synchronous consumers have the same publication boundary as detached chunk commits.
+            ProductMemoryBudget.Lease publicationMemory = GraphPublicationCommit.Prepare(settings, outputs);
+            try
+            {
+                foreach (ChunkCommitStep step in ApplyOutputStages(data, outputs, settings, overrides, chunkWorldBounds, metresPerSample, shapeRequests)) { }
+                if (!GraphPublicationCommit.Commit(settings, outputs, publicationMemory, data)) return false; // UC-T03-10: capture actual native holes as well as final heights.
+                publicationMemory = null;
+            }
+            finally { publicationMemory?.Dispose(); }
+            return (outputs.heightmap != null && settings != null && settings.generateCollider) || outputs.requestColliderRebuild;
+        }
 
-            bool needsColliderRebuild = false;
+        // UC-T02-04: native uploads are bounded by payload as well as a row limit; one Unity call remains indivisible.
+        internal const int MaximumUploadBytes = 256 * 1024;
+        private static bool CanApplyOutputs(TerrainData data, OutputBag outputs, UniverseCreatorObject settings) =>
+            data != null && outputs != null && (!outputs.RunId.IsAssigned ||
+                (settings != null && settings.GenerationScheduler.IsCurrent(outputs.RunId)));
+
+        /// <summary>Prepares and uploads detached terrain in bounded steps on the main thread; cancellation leaves it unpublished.</summary>
+        /// <param name="data">Detached target TerrainData; null produces no steps.</param>
+        /// <param name="outputs">Owned output arrays; heights are modified by shaping. Null produces no steps.</param>
+        /// <param name="settings">Owning world; required for assigned run IDs.</param>
+        /// <param name="overrides">Optional authored sculpt layer.</param>
+        /// <param name="chunkWorldBounds">Chunk bounds in world metres.</param>
+        /// <param name="metresPerSample">Positive sample spacing; zero skips spatial shaping.</param>
+        /// <param name="shapeRequests">Optional path-tool requests in world metres.</param>
+        /// <returns>Completed stages; stale revisions terminate without further writes. Dispose when abandoning enumeration.</returns>
+        /// <remarks>The caller owns target disposal and must not attach it until enumeration completes for the current run.
+        /// Native allocation, layer reconciliation and SyncHeightmap are indivisible and must be timed by the caller.</remarks>
+        public static IEnumerable<ChunkCommitStep> ApplyOutputStages(TerrainData data, OutputBag outputs, UniverseCreatorObject settings,
+                                        TerrainOverrideLayer overrides, Bounds chunkWorldBounds,
+                                        float metresPerSample, IReadOnlyList<TerrainShapeRequest> shapeRequests) =>
+            ApplyOutputStages(data, outputs, settings, overrides, chunkWorldBounds, metresPerSample, shapeRequests, false);
+
+        // UC-T09-04: an existing expansion border already owns its painted surface and native placements.
+        internal static IEnumerable<ChunkCommitStep> ApplyOutputStages(TerrainData data, OutputBag outputs, UniverseCreatorObject settings,
+                                        TerrainOverrideLayer overrides, Bounds chunkWorldBounds,
+                                        float metresPerSample, IReadOnlyList<TerrainShapeRequest> shapeRequests, bool preserveSurface,
+                                        bool useWorldPalette = false)
+        {
+            if (!CanApplyOutputs(data, outputs, settings)) yield break;
 
             // Heightmap
             if (outputs.heightmap != null)
@@ -162,16 +202,31 @@ namespace UniverseCreator.TerrainSystem
                                   settings != null ? settings.maxHeightMeters : 0f,
                                   ChunkLabel(chunkWorldBounds), settings);
 
-                data.SetHeightsDelayLOD(0, 0, outputs.heightmap);
+                // UC-T03-10: custom normal outputs follow the same final ground as native Terrain, after every modifier.
+                Bounds normalBounds = chunkWorldBounds.size.x > 0f && chunkWorldBounds.size.z > 0f
+                    ? chunkWorldBounds : new Bounds(data.size * 0.5f, data.size); // UC-T03-10: the synchronous overload still has native sample spacing.
+                ReconcileFinalNormals(outputs, outputs.heightmap, settings, normalBounds, data.size.y);
+
+                yield return new ChunkCommitStep(ChunkCommitStage.PrepareHeights);
+                using (IEnumerator<ChunkCommitStep> uploads = UploadHeightStages(data, outputs.heightmap).GetEnumerator())
+                    while (CanApplyOutputs(data, outputs, settings) && uploads.MoveNext()) yield return uploads.Current;
 
                 // Flush: uploads the samples to the GPU and rebuilds the patch LODs and
-                // the physics heightfield on every Terrain sharing this data.
-                data.SyncHeightmap();
-
-                needsColliderRebuild = settings != null && settings.generateCollider;
+                // the physics heightfield on every Terrain sharing this data. This flush
+                // is on PURPOSE here, not redundant with StitchGrid's: it makes THIS cell
+                // usable (drawn + collidable) the moment it is applied, during a bake that
+                // streams in over many pumps; StitchGrid's later flush re-applies after the
+                // seam welds at settle time. (T5-verified: the two serve different moments,
+                // so neither is removed.)
+                if (!CanApplyOutputs(data, outputs, settings)) yield break;
+                SyncHeightmap(data, preserveSurface, settings);
+                yield return new ChunkCommitStep(ChunkCommitStage.SyncHeightmap);
             }
 
+            if (preserveSurface) yield break;
+            if (!CanApplyOutputs(data, outputs, settings)) yield break;
             // Splatmap (texture layers)
+            float[,,] preparedSplat = null;
             if (outputs.splatmap != null)
             {
                 // The graph paints channel L meaning "terrain layer L". Unity's
@@ -188,9 +243,10 @@ namespace UniverseCreator.TerrainSystem
                 // the paint. A splatmap whose depth and resolution already match (worlds
                 // where those line up) passes through untouched.
                 float[,,] splat = ReconcileSplatResolution(data, outputs.splatmap);
+                if (useWorldPalette) ApplyLayers(data, settings, outputs); // UC-T39.1: size native control maps before assigning the indexed palette.
                 splat = ReconcileSplatLayers(data, splat, ChunkLabel(chunkWorldBounds),
                                              outputs.splatLayerTextures);
-                data.SetAlphamaps(0, 0, splat);
+                preparedSplat = splat;
             }
             else if (data.terrainLayers != null && data.terrainLayers.Length > 0 && data.alphamapResolution > 0)
             {
@@ -204,8 +260,31 @@ namespace UniverseCreator.TerrainSystem
                         defaultSplat[y, x, 0] = 1f;
                     }
                 }
-                data.SetAlphamaps(0, 0, defaultSplat);
+                preparedSplat = defaultSplat;
             }
+            yield return new ChunkCommitStep(ChunkCommitStage.PrepareTextures);
+            if (preparedSplat != null)
+            {
+                int width = preparedSplat.GetLength(1), height = preparedSplat.GetLength(0), layers = preparedSplat.GetLength(2);
+                // A rectangle may need to split horizontally too when many layers make one full row exceed the cap.
+                int columns = Mathf.Max(1, Mathf.Min(width, MaximumUploadBytes / Mathf.Max(sizeof(float), layers * sizeof(float))));
+                int rows = Mathf.Max(1, Mathf.Min(32, MaximumUploadBytes / Mathf.Max(sizeof(float), columns * layers * sizeof(float))));
+                float[,,] strip = null;
+                for (int z = 0; z < height; z += rows)
+                for (int x = 0; x < width; x += columns)
+                {
+                    if (!CanApplyOutputs(data, outputs, settings)) yield break;
+                    int countZ = Mathf.Min(rows, height - z), countX = Mathf.Min(columns, width - x);
+                    if (strip == null || strip.GetLength(0) != countZ || strip.GetLength(1) != countX)
+                        strip = new float[countZ, countX, layers];
+                    for (int row = 0; row < countZ; row++)
+                        System.Buffer.BlockCopy(preparedSplat, ((z + row) * width + x) * layers * sizeof(float), strip,
+                            row * countX * layers * sizeof(float), countX * layers * sizeof(float));
+                    data.SetAlphamaps(x, z, strip);
+                    yield return new ChunkCommitStep(ChunkCommitStage.UploadTextures, (long)countZ * countX * layers * sizeof(float));
+                }
+            }
+            if (!CanApplyOutputs(data, outputs, settings)) yield break;
             
             // Rebuild basemap so distant chunks don't fall back to a grey uninitialized texture
             data.SetBaseMapDirty();
@@ -213,7 +292,18 @@ namespace UniverseCreator.TerrainSystem
             // Holes (tunnels, caves, underwater passages)
             if (outputs.holes != null)
             {
-                data.SetHoles(0, 0, outputs.holes);
+                int width = outputs.holes.GetLength(1), height = outputs.holes.GetLength(0);
+                int rows = Mathf.Max(1, Mathf.Min(32, MaximumUploadBytes / width));
+                bool[,] strip = null;
+                for (int z = 0; z < height; z += rows)
+                {
+                    if (!CanApplyOutputs(data, outputs, settings)) yield break;
+                    int count = Mathf.Min(rows, height - z);
+                    if (strip == null || strip.GetLength(0) != count) strip = new bool[count, width];
+                    System.Buffer.BlockCopy(outputs.holes, z * width, strip, 0, count * width);
+                    data.SetHoles(0, z, strip);
+                    yield return new ChunkCommitStep(ChunkCommitStage.UploadHoles, (long)count * width);
+                }
             }
 
             // Detail layers are NOT written here. SetDetailLayer requires a grid of
@@ -223,7 +313,48 @@ namespace UniverseCreator.TerrainSystem
             // moved that to ScatterApplier.ApplyDetailGrids, which resamples first
             // and also owns the prototype array those layers index into.
 
-            return needsColliderRebuild || outputs.requestColliderRebuild;
+        }
+
+        // UC-T09-04: height sync can move native trees. Retain their exact stored positions for existing borders.
+        internal static void SyncHeightmap(TerrainData data, bool preserveTrees, UniverseCreatorObject world)
+        {
+            int count = preserveTrees ? data.treeInstanceCount : 0;
+            using var memory = count > 0 ? world?.ProductMemory.Reserve(64L + count * 64L) : null;
+            TreeInstance[] trees = count > 0 ? data.treeInstances : null;
+            data.SyncHeightmap();
+            if (trees != null) data.SetTreeInstances(trees, false);
+        }
+
+        // UC-T02-04: one rectangle implementation for detached uploads and already-accepted seam repairs.
+        // UC-T03-10: one owner for optional normals after primary upload, seam writes and synchronous authored re-cuts.
+        internal static void ReconcileFinalNormals(OutputBag outputs, float[,] heights, UniverseCreatorObject world, Bounds bounds, float heightScale)
+        {
+            if (outputs == null || outputs.normals == null || heights == null) return;
+            using var memory = world?.ProductMemory.Reserve(64L + heights.LongLength * 16L);
+            var field = new Matrix(new CoordRect(0, 0, heights.GetLength(1), heights.GetLength(0))) {
+                worldPos = bounds.min, worldSize = bounds.size, worldHeight = heightScale };
+            System.Buffer.BlockCopy(heights, 0, field.arr, 0, field.arr.Length * sizeof(float));
+            outputs.normals = MatrixOperations.SobelNormals(field);
+            if (outputs.normalStrength < 1f) for (int i = 0; i < outputs.normals.Length; i++)
+                outputs.normals[i] = Vector3.Lerp(Vector3.up, outputs.normals[i], outputs.normalStrength).normalized;
+        }
+
+        internal static IEnumerable<ChunkCommitStep> UploadHeightStages(TerrainData data, float[,] heights)
+        {
+            if (data == null || heights == null) yield break;
+            int width = heights.GetLength(1), height = heights.GetLength(0);
+            if (width < 1 || height < 1 || width > data.heightmapResolution || height > data.heightmapResolution)
+                throw new System.ArgumentException("Height upload dimensions must fit the target terrain.", nameof(heights));
+            int rows = Mathf.Max(1, Mathf.Min(32, MaximumUploadBytes / (width * sizeof(float))));
+            float[,] strip = null;
+            for (int z = 0; z < height; z += rows)
+            {
+                int count = Mathf.Min(rows, height - z);
+                if (strip == null || strip.GetLength(0) != count) strip = new float[count, width];
+                System.Buffer.BlockCopy(heights, z * width * sizeof(float), strip, 0, count * width * sizeof(float));
+                data.SetHeightsDelayLOD(0, z, strip);
+                yield return new ChunkCommitStep(ChunkCommitStage.UploadHeights, (long)count * width * sizeof(float));
+            }
         }
 
         // One shared material for every chunk that has no world material assigned.
@@ -421,6 +552,52 @@ namespace UniverseCreator.TerrainSystem
         private static readonly Dictionary<int, DescribedLayerCache> describedLayers =
             new Dictionary<int, DescribedLayerCache>();
 
+#if UNITY_EDITOR
+        [System.Serializable]
+        internal struct ArchivedLayerRecipe
+        {
+            [SerializeField] internal LayerSource Source;
+            [SerializeField] internal SplatLayerTexture Descriptor;
+            [SerializeField] internal bool HasAlbedo, HasNormal, HasOcclusion;
+
+            internal enum LayerSource { Unrecognized, Fallback, Autofill, Described }
+        }
+
+        private sealed class GeneratedLayerRecipe { internal ArchivedLayerRecipe Value; }
+        // Another world can replace the channel cache before this terrain is archived.
+        // Track the recipe by its actual layer without extending that layer's lifetime.
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<TerrainLayer, GeneratedLayerRecipe> generatedLayerRecipes = new();
+
+        internal static ArchivedLayerRecipe GetArchivedLayerRecipe(TerrainLayer layer, int index)
+        {
+            if (layer == null) return default;
+            if (layer == fallbackLayer) return new ArchivedLayerRecipe { Source = ArchivedLayerRecipe.LayerSource.Fallback };
+            if (index < autofillLayers.Count && layer == autofillLayers[index])
+                return new ArchivedLayerRecipe { Source = ArchivedLayerRecipe.LayerSource.Autofill };
+            return generatedLayerRecipes.TryGetValue(layer, out var tracked) ? tracked.Value : default;
+        }
+
+        internal static TerrainLayer RestoreArchivedLayer(ArchivedLayerRecipe recipe, int index)
+        {
+            switch (recipe.Source)
+            {
+                case ArchivedLayerRecipe.LayerSource.Fallback:
+                    EnsureFallbackLayer();
+                    return fallbackLayer;
+                case ArchivedLayerRecipe.LayerSource.Autofill:
+                    return AutofillLayer(index);
+                case ArchivedLayerRecipe.LayerSource.Described:
+                    var descriptor = recipe.Descriptor;
+                    if (recipe.HasAlbedo != (descriptor.albedo != null) || recipe.HasNormal != (descriptor.normal != null) ||
+                        recipe.HasOcclusion != (descriptor.ao != null))
+                        throw new System.IO.InvalidDataException("The saved terrain layer " + index + " is missing a source texture.");
+                    return DescribedLayer(index, descriptor);
+                default:
+                    throw new System.IO.InvalidDataException("The saved terrain layer " + index + " is missing its asset or generated layer recipe.");
+            }
+        }
+#endif
+
         // Flat single-colour textures keyed by quantised colour, so a snow-white stand-in
         // is built once and shared by every channel and chunk that needs that colour.
         private static readonly Dictionary<int, Texture2D> flatTintTextures =
@@ -491,6 +668,13 @@ namespace UniverseCreator.TerrainSystem
             float tileZ = d.tileSizeMetres.y > 0.01f ? d.tileSizeMetres.y : tileX;
             layer.tileSize = new Vector2(tileX, tileZ);
 
+#if UNITY_EDITOR
+            generatedLayerRecipes.Add(layer, new GeneratedLayerRecipe { Value = new ArchivedLayerRecipe
+            {
+                Source = ArchivedLayerRecipe.LayerSource.Described, Descriptor = d,
+                HasAlbedo = d.albedo != null, HasNormal = d.normal != null, HasOcclusion = d.ao != null
+            }});
+#endif
             describedLayers[index] = new DescribedLayerCache { desc = d, layer = layer };
             return layer;
         }
@@ -591,6 +775,26 @@ namespace UniverseCreator.TerrainSystem
             if (src == null) return null;
             if (src.isReadable) return src;
 
+            // T6: the ReadPixels below is a main-thread GPU stall. On device that is a
+            // hitch every time an AO/mask map ships without Read/Write enabled, so at
+            // runtime on mobile we SKIP the readback (the mask degrades to albedo+normal)
+            // and tell the author to tick Read/Write on the import instead. In the editor
+            // the readback is allowed but a one-time warning flags the device cost.
+            if (Application.isMobilePlatform && !Application.isEditor)
+            {
+                WarnOnce("ao-readback-mobile",
+                    "Universe Creator: an AO/mask texture is not Read/Write enabled; skipping its " +
+                    "GPU readback on device to avoid a frame stall. Enable Read/Write on the texture " +
+                    "import to pack it.");
+                return null;
+            }
+
+            if (Application.isEditor)
+                WarnOnce("ao-readback-editor",
+                    "Universe Creator: packing an AO/mask texture that is not Read/Write enabled needs a " +
+                    "GPU readback - fine in the editor, but it stalls on device. Enable Read/Write on the " +
+                    "texture import before shipping to mobile.");
+
             RenderTexture rt = RenderTexture.GetTemporary(
                 src.width, src.height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
             RenderTexture prev = RenderTexture.active;
@@ -608,6 +812,17 @@ namespace UniverseCreator.TerrainSystem
                 RenderTexture.active = prev;
                 RenderTexture.ReleaseTemporary(rt);
             }
+        }
+
+        // One warning per distinct key per session, so a per-chunk/per-layer path cannot
+        // spam the console with the same advice.
+        private static readonly System.Collections.Generic.HashSet<string> s_warnedKeys
+            = new System.Collections.Generic.HashSet<string>();
+
+        private static void WarnOnce(string key, string message)
+        {
+            if (!s_warnedKeys.Add(key)) return;
+            Debug.LogWarning(message);
         }
 
         // Highest channel deficit already reported this session, so the autofill
@@ -713,9 +928,9 @@ namespace UniverseCreator.TerrainSystem
         /// Prefer making the control texture match the map, so no fidelity is lost and
         /// the splat stays per-sample like the heightmap the same graph wrote. If Unity
         /// keeps a different resolution than requested (or the map is not square), fall
-        /// back to a nearest-neighbour resample onto whatever alphamapResolution actually
-        /// became - the weights are already normalised per pixel, so a nearest copy keeps
-        /// each pixel summing to 1. Returns the map to hand to SetAlphamaps.
+        /// back to endpoint-aligned bilinear membership sampling onto the actual resolution.
+        /// UC-T07-04: normalize nonnegative coverage without interpolating category IDs.
+        /// Returns the map to hand to SetAlphamaps.
         /// </summary>
         public static float[,,] ReconcileSplatResolution(TerrainData data, float[,,] splat)
         {
@@ -735,15 +950,43 @@ namespace UniverseCreator.TerrainSystem
 
             // Unity kept a resolution of its own, or the map was non-square: resample to
             // exactly what the terrain now expects so the write can never be rejected.
-            float[,,] resized = new float[aRes, aRes, layers];
-            for (int z = 0; z < aRes; z++)
+            return ResampleSplatWeights(splat, aRes, aRes); // UC-T07-04: interpolate independent weights, preserving both world-cell endpoints.
+        }
+
+        /// <summary>UC-T07-04: resamples endpoint-aligned terrain membership weights with bilinear interpolation and nonnegative normalization.</summary>
+        /// <param name="splat">Nonempty [z,x,layer] terrain lattice; finite weights, with negative coverage clamped to zero.</param>
+        /// <param name="width">Positive target X sample count.</param>
+        /// <param name="height">Positive target Z sample count.</param>
+        /// <returns>A new [height,width,layer] lattice; empty coverage falls back to layer zero.</returns>
+        /// <exception cref="System.ArgumentException">Dimensions are empty or weights are nonfinite.</exception>
+        /// <remarks>Terrain fields include world-cell endpoints. Generic pixel images use their separate pixel-centre sampler.
+        /// This filter never decodes categories or changes the authored TerrainLayer ordering.</remarks>
+        public static float[,,] ResampleSplatWeights(float[,,] splat, int width, int height)
+        {
+            if (splat == null || width < 1 || height < 1 || splat.GetLength(0) < 1 || splat.GetLength(1) < 1 || splat.GetLength(2) < 1)
+                throw new System.ArgumentException("Terrain membership resampling requires nonempty dimensions.");
+            int mapH = splat.GetLength(0), mapW = splat.GetLength(1), layers = splat.GetLength(2);
+            float[,,] resized = new float[height, width, layers];
+            for (int z = 0; z < height; z++)
             {
-                int srcZ = mapH == aRes ? z : Mathf.Min(mapH - 1, (int)((long)z * mapH / aRes));
-                for (int x = 0; x < aRes; x++)
+                float pz = height == 1 ? (mapH - 1) * 0.5f : (float)z * (mapH - 1) / (height - 1);
+                int z0 = Mathf.FloorToInt(pz), z1 = Mathf.Min(z0 + 1, mapH - 1);
+                for (int x = 0; x < width; x++)
                 {
-                    int srcX = mapW == aRes ? x : Mathf.Min(mapW - 1, (int)((long)x * mapW / aRes));
+                    float px = width == 1 ? (mapW - 1) * 0.5f : (float)x * (mapW - 1) / (width - 1);
+                    int x0 = Mathf.FloorToInt(px), x1 = Mathf.Min(x0 + 1, mapW - 1); double total = 0;
                     for (int L = 0; L < layers; L++)
-                        resized[z, x, L] = splat[srcZ, srcX, L];
+                    {
+                        float a = splat[z0, x0, L], b = splat[z0, x1, L], c = splat[z1, x0, L], d = splat[z1, x1, L];
+                        if (float.IsNaN(a) || float.IsInfinity(a) || float.IsNaN(b) || float.IsInfinity(b) ||
+                            float.IsNaN(c) || float.IsInfinity(c) || float.IsNaN(d) || float.IsInfinity(d))
+                            throw new System.ArgumentException("Terrain membership weights must be finite.");
+                        float weight = Mathf.Lerp(Mathf.Lerp(Mathf.Max(0, a), Mathf.Max(0, b), px - x0),
+                            Mathf.Lerp(Mathf.Max(0, c), Mathf.Max(0, d), px - x0), pz - z0);
+                        resized[z, x, L] = weight; total += weight;
+                    }
+                    if (total > 0) for (int L = 0; L < layers; L++) resized[z, x, L] = (float)(resized[z, x, L] / total);
+                    else resized[z, x, 0] = 1;
                 }
             }
             return resized;
@@ -769,6 +1012,9 @@ namespace UniverseCreator.TerrainSystem
         /// on every pass, and separate from ConfigureTerrain because these are not
         /// values a user tunes - they are the difference between ground and nothing.
         /// </summary>
+        /// <param name="terrain">Native terrain recipient; null is a no-op.</param>
+        /// <param name="settings">Optional world material and instancing policy; null uses the existing material or shared fallback.</param>
+        /// <remarks>Main thread. Preserves the authored GameObject layer so the host camera's culling mask remains meaningful.</remarks>
         public static void EnsureRenderable(Terrain terrain, UniverseCreatorObject settings)
         {
             if (terrain == null) return;
@@ -810,7 +1056,7 @@ namespace UniverseCreator.TerrainSystem
             if (terrain.gameObject != null)
             {
                 terrain.gameObject.SetActive(true);
-                terrain.gameObject.layer = LayerMask.NameToLayer("Default");
+                // UC Scene/Play repair: layer belongs to the authored camera/terrain contract, not restoration.
             }
 
             // Instanced terrain feeds every patch transform through the shader's
@@ -937,26 +1183,20 @@ namespace UniverseCreator.TerrainSystem
         }
 
         /// <summary>
-        /// Assigns the world's terrain layers to a chunk. Splatmaps written by Texture
-        /// Output nodes index these by channel, so a chunk with no layers assigned
-        /// renders as untextured no matter what the graph produced.
+        /// Assigns the world's indexed terrain palette, using visible stand-ins in empty slots.
         /// </summary>
+        /// <param name="data">Native terrain data to update. A null value is ignored.</param>
+        /// <param name="settings">World with the authored terrain palette. A null value is ignored.</param>
         public static void ApplyLayers(TerrainData data, UniverseCreatorObject settings)
+            => ApplyLayers(data, settings, null);
+
+        private static void ApplyLayers(TerrainData data, UniverseCreatorObject settings, OutputBag outputs)
         {
             if (data == null || settings == null) return;
-            if (settings.terrainLayers == null || settings.terrainLayers.Length == 0)
-            {
-                // No authored layers yet: give the chunk a visible stand-in so a new
-                // world shows ground instead of reading as a failed generation.
-                EnsureVisibleLayer(data);
-                return;
-            }
-
-            // Skip nulls: an inspector array almost always has an empty trailing slot
-            // while the user is filling it in, and the terrain rejects those.
-            int count = 0;
-            for (int i = 0; i < settings.terrainLayers.Length; i++)
-                if (settings.terrainLayers[i] != null) count++;
+            var authored = settings.terrainLayers;
+            int authoredCount = authored?.Length ?? 0;
+            while (authoredCount > 0 && authored[authoredCount - 1] == null) authoredCount--;
+            int count = Mathf.Max(authoredCount, outputs?.splatmap?.GetLength(2) ?? 0);
 
             if (count == 0)
             {
@@ -965,9 +1205,12 @@ namespace UniverseCreator.TerrainSystem
             }
 
             TerrainLayer[] layers = new TerrainLayer[count];
-            int w = 0;
-            for (int i = 0; i < settings.terrainLayers.Length; i++)
-                if (settings.terrainLayers[i] != null) layers[w++] = settings.terrainLayers[i];
+            for (int i = 0; i < count; i++)
+            {
+                // UC-T39.1: channels address slots. Compacting an empty middle slot shifts every later material.
+                var layer = i < authoredCount ? authored[i] : null;
+                layers[i] = layer != null ? layer : DescribedOrAutofillLayer(i, outputs?.splatLayerTextures);
+            }
 
             // Re-assigning identical layers reallocates the splatmaps and wipes what
             // the graph just painted, so only write when the set actually differs.

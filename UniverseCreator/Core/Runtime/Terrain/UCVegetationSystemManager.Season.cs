@@ -68,9 +68,9 @@ namespace UniverseCreator.TerrainSystem
         private float tickAccumulator;
         private bool tickPrimed;
 
-        // The phase the world's vegetation was last actually built at, so the tick
-        // can tell when the season has moved far enough to be worth reapplying.
+        // UC-T06-09: last native colour refresh phase; accepted placement has its own revision.
         private float lastAppliedSeasonPhase = -1f;
+        private float lastAppliedWetness = -1f, lastAppliedSnow = -1f, lastAppliedSnowLine = -1f; // UC-T06-09: coarse native weather tint requests.
 
         /// <summary>
         /// The season phase to render with. Interpolated between ticks, so nothing
@@ -145,33 +145,41 @@ namespace UniverseCreator.TerrainSystem
         /// second machine. The weather manager's Update owns time now, and this
         /// reads the answer it produced. (W-03)
         ///
-        /// The elapsed argument is kept: the between-tick season interpolation is
-        /// measured against it.
+        /// UC-T06-09: elapsed time is validated for the tick API; the frame accumulator owns interpolation.
         /// </summary>
+        /// <param name="elapsedSeconds">Finite nonnegative real seconds since the prior tick; zero is valid for initial priming.</param>
+        /// <remarks>UC-T06-09: updates appearance requests only; climate-dependent placement changes require explicit Run/Apply.</remarks>
+        /// <exception cref="System.ArgumentOutOfRangeException">Elapsed time is negative or nonfinite; tick state is unchanged.</exception>
         public void EcologyTick(float elapsedSeconds)
         {
+            if (!ScatterApplier.Finite(elapsedSeconds) || elapsedSeconds < 0) throw new System.ArgumentOutOfRangeException(nameof(elapsedSeconds));
             tickStartPhase = tickPrimed ? tickEndPhase : ResolvedSeasonPhase;
             tickEndPhase = ResolvedSeasonPhase;
             tickPrimed = true;
             EcologyTickCount++;
+            float wetness = ResolvedWetness;
+            var weather = Weather;
+            float snow = weather != null ? weather.snowIntensity : 0;
+            float snowLine = weather != null ? weather.snowLineMetres : 0;
 
             if (lastAppliedSeasonPhase < 0f)
             {
                 lastAppliedSeasonPhase = tickEndPhase;
+                lastAppliedWetness = wetness; lastAppliedSnow = snow; lastAppliedSnowLine = snowLine;
                 return;
             }
 
-            // A rebuild is what makes the new season visible, and a rebuild is not
-            // cheap, so it waits until the year has actually moved. Measured in days
-            // rather than in ticks: the same threshold then behaves the same way at
-            // any year length.
+            // UC-T06-09: coarse native tint refresh is separate from accepted ecological placement.
+            // Shared shader globals still interpolate every frame; no candidate pass runs here.
             float movedDays = Phenology.CyclicDelta(lastAppliedSeasonPhase, tickEndPhase) *
                               EcoConstants.DaysPerTropicalYear;
 
-            if (movedDays >= Mathf.Max(0.5f, seasonRefreshDays))
+            if (movedDays >= Mathf.Max(0.5f, seasonRefreshDays) || Mathf.Abs(wetness - lastAppliedWetness) >= 1f / 255f ||
+                Mathf.Abs(snow - lastAppliedSnow) >= 1f / 255f || Mathf.Abs(snowLine - lastAppliedSnowLine) >= 1f)
             {
                 lastAppliedSeasonPhase = tickEndPhase;
-                MarkSettingsDirty();
+                lastAppliedWetness = wetness; lastAppliedSnow = snow; lastAppliedSnowLine = snowLine;
+                MarkAppearanceDirty(); // UC-T06-09: retain positions, keys, accepted placement and native colliders.
             }
         }
 
@@ -318,15 +326,15 @@ namespace UniverseCreator.TerrainSystem
         // ---------------------------------------------------------------------
 
         /// <summary>
-        /// 0-1 surface wetness, read from the weather manager. Vegetation never
-        /// writes this; § 6 is read-only on weather.
+        /// Surface wetness in [0,1] from the world's accepted observer weather, or zero without a weather owner.
+        /// UC-T08-05: vegetation reads the same sample as rendering and never changes weather or placement.
         /// </summary>
         public float ResolvedWetness
         {
             get
             {
                 UCWeatherSystemManager w = Weather;
-                return w != null ? Mathf.Clamp01(w.surfaceWetness) : 0f;
+                return w != null ? Mathf.Clamp01(w.ResolveWeather().wetness) : 0f;
             }
         }
 

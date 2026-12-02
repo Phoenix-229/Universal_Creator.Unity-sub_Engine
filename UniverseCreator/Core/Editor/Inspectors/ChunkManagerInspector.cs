@@ -43,10 +43,12 @@ namespace UniverseCreator.Editor.Inspectors
         // on Resident Window / Height Offset triggering RebuildAll/RefreshSliceMap (R2-10/§19).
         private bool sliderDragged;
 
+        /// <summary>Shows graph assignment for an unconfigured owning world; otherwise edits saved chunk settings through the existing rebuild policy.</summary>
         public override void OnInspectorGUI()
         {
+            if (UCInspectorUI.DrawMissingTerrainGraph(targets)) return; // UC repair 31: keep saved native chunks while guidance is shown.
             manager = (ChunkManager)target;
-            owner = manager.GetComponentInParent<UniverseCreatorObject>();
+            owner = manager.GetComponentInParent<UniverseCreatorObject>(true); // UC repair 31: inactive worlds still own their saved Inspector settings.
             ownerChanged = false;
             layoutChanged = false;
             mapChanged = false;
@@ -65,6 +67,19 @@ namespace UniverseCreator.Editor.Inspectors
             }
 
             EditorGUILayout.Space(6);
+            if (!string.IsNullOrEmpty(manager.ReadinessDiagnostic))
+                EditorGUILayout.HelpBox(manager.ReadinessDiagnostic, MessageType.Error); // UC-T09-03: a held landing/reveal names the failed dependency instead of silently hanging.
+            if (!string.IsNullOrEmpty(manager.TerrainResidencyDiagnostic))
+                EditorGUILayout.HelpBox(manager.TerrainResidencyDiagnostic, MessageType.Warning); // UC-T09-04: preserve the payload and expose a bounded retry.
+            if (!string.IsNullOrEmpty(manager.FarTerrainDiagnostic))
+                EditorGUILayout.HelpBox(manager.FarTerrainDiagnostic, MessageType.Warning);
+            if (owner.retireDormantTerrain)
+                EditorGUILayout.LabelField("Terrain Residency", $"Dormant {manager.DormantTerrainCount} / {manager.DormantTerrainBytes / 1048576.0:F2} MiB; distant {manager.FarTerrainCount} / {manager.FarTerrainBytes / 1048576.0:F2} MiB");
+            if (!string.IsNullOrEmpty(manager.TerrainResidencyDiagnostic) || !string.IsNullOrEmpty(manager.FarTerrainDiagnostic))
+            {
+                if (GUILayout.Button(new GUIContent("Retry Terrain Residency", "Retry through the existing commit pump after freeing memory or correcting the payload.")))
+                    manager.RetryTerrainResidency();
+            }
             DrawDimensions();
             EditorGUILayout.Space(4);
             DrawSliceMap();
@@ -88,14 +103,8 @@ namespace UniverseCreator.Editor.Inspectors
             {
                 if (owner.graph != null)
                 {
-                    // A layout rebuild replaces the pool and re-runs the graph over
-                    // the live terrains, so pull any hand sculpting out first on the
-                    // exact same terms as the world's own commit path
-                    // (UniverseCreatorObject.RebuildChunks): RebuildAll does not
-                    // capture on its own, and a tool that drives it directly must, or
-                    // the sculpt is lost under the regenerated surface. C-04.
-                    if (owner.captureManualEditsOnRegenerate) manager.CaptureManualEdits();
-                    manager.RebuildAll();
+                    // UC repair 37: the world entry point captures sculpts and settles water.
+                    owner.RebuildChunks();
                 }
                 else
                     manager.RebuildLayout();
@@ -352,13 +361,15 @@ namespace UniverseCreator.Editor.Inspectors
             using (new EditorGUI.IndentLevelScope())
             {
                 Transform focus = (Transform)EditorGUILayout.ObjectField(
-                    new GUIContent("LOD Focus", "What the LOD grid centres on. Defaults to the main camera."),
+                    new GUIContent("LOD Focus", "What the LOD grid centres on. Defaults to Main Camera. For a camera outside this world, also assign its Transform to LightingSystem > Lighting Graph > Environment Sample Target. Parenting is optional."),
                     manager.focus, typeof(Transform), true);
                 if (focus != manager.focus)
                 {
                     RecordManager("Change Focus");
                     manager.focus = focus;
                 }
+
+                DrawCameraDiagnostics(); // UC Scene/Play: reveal the actual lens/binding without silently moving a host camera.
 
                 Material shell = (Material)EditorGUILayout.ObjectField(
                     new GUIContent("Tunnel Shell Material", "Walls and floors of carved tunnels."),
@@ -378,6 +389,47 @@ namespace UniverseCreator.Editor.Inspectors
                     manager.wireframePreviewColour = wire;
                 }
             }
+        }
+
+        /// <summary>Displays the focus camera, accepted-ground clearance and presentation/layer diagnostics without modifying host transforms, terrain or lenses.</summary>
+        /// <remarks>Editor only; environment ownership is explicit for cameras outside the world hierarchy.</remarks>
+        private void DrawCameraDiagnostics()
+        {
+            Camera camera = manager.focus != null ? manager.focus.GetComponent<Camera>() : null;
+            if (camera == null) camera = Camera.main;
+            using (new EditorGUI.DisabledScope(true))
+                EditorGUILayout.ObjectField("View Camera", camera, typeof(Camera), true);
+            if (camera == null)
+            {
+                EditorGUILayout.HelpBox("Game view needs an enabled Camera. Assign its Transform to LOD Focus, or tag the intended camera MainCamera.", MessageType.Info);
+                return;
+            }
+            EditorGUILayout.LabelField("Camera Position (world m)", camera.transform.position.ToString("F2"));
+            EditorGUILayout.LabelField("Camera Near / Far (m)", $"{camera.nearClipPlane:F2} / {camera.farClipPlane:F0}");
+            if (!camera.isActiveAndEnabled)
+                EditorGUILayout.HelpBox("This camera is disabled. Game view cannot use its image until the camera and its GameObject are enabled.", MessageType.Warning);
+            // UC repair 32: diagnose native readiness independently from light intensity and camera placement.
+            if (manager.TryGetAcceptedTerrainAt(camera.transform.position, out var ground, out var readiness))
+            {
+                float groundHeight = ground.SampleHeight(camera.transform.position) + ground.transform.position.y;
+                float clearance = camera.transform.position.y - groundHeight;
+                EditorGUILayout.LabelField("Ground Height / Camera Clearance (m)", $"{groundHeight:F2} / {clearance:F2}");
+                if (clearance <= 0)
+                    EditorGUILayout.HelpBox("This camera is on or below accepted ground. Move it above the surface and aim it toward the landscape.", MessageType.Warning);
+                if ((camera.cullingMask & (1 << ground.gameObject.layer)) == 0)
+                    EditorGUILayout.HelpBox("This camera's Culling Mask excludes the ground layer: " + LayerMask.LayerToName(ground.gameObject.layer) + ". Include that layer in the Camera Inspector.", MessageType.Warning);
+                if (!readiness.Visible)
+                    EditorGUILayout.HelpBox("Accepted ground exists, but its terrain presentation is hidden. Check Draw Heightmap, world activation and pending graph dependencies; changing light intensity will not reveal it.", MessageType.Warning);
+                if (!readiness.DependentsReady)
+                    EditorGUILayout.HelpBox("Terrain is accepted; dependent graph work is still pending or failed. Readiness: " + manager.ReadinessDiagnostic, MessageType.Info);
+            }
+            else
+                EditorGUILayout.HelpBox("No resident accepted ground is available under this camera. Check its world position and generation status; a flat placeholder is not a completed surface.", MessageType.Info);
+            var bindings = owner != null ? owner.GetComponent<UCWorldGraphBindings>() : null;
+            if (owner != null && !camera.transform.IsChildOf(owner.transform) &&
+                (bindings == null || bindings.EnvironmentSampleTarget != camera.transform))
+                EditorGUILayout.HelpBox("For this external camera, assign its Transform to LightingSystem > Lighting Graph > Environment Sample Target so the world publishes its sky and weather for this view.", MessageType.Info);
+            EditorGUILayout.HelpBox("Place this camera above the actual ground and aim it at the landscape. Frame the intended Scene view, select the camera and use GameObject > Align With View. Check its Culling Mask and near/far clipping in the Camera Inspector; UC preserves those settings. A character and camera parenting are optional.", MessageType.Info);
         }
 
         // =====================================================================
@@ -521,11 +573,7 @@ namespace UniverseCreator.Editor.Inspectors
                 if (UCInspectorUI.TintedButton("Rebuild All Cells", UCInspectorUI.ButtonBlue))
                 {
                     Debug.Log("[Universe Creator] Rebuilding all cells...");
-                    // Same contract as the world's commit path: RebuildAll overwrites
-                    // the live terrains, so capture hand sculpts first when capture is
-                    // on, or they are lost under the regenerated surface. C-04.
-                    if (owner.captureManualEditsOnRegenerate) manager.CaptureManualEdits();
-                    manager.RebuildAll();
+                    owner.RebuildChunks();
                 }
 
                 if (UCInspectorUI.TintedButton("Cancel", UCInspectorUI.ButtonRed))

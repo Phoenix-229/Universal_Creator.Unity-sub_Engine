@@ -95,7 +95,7 @@ namespace UniverseCreator.Nodes.Texturing
     /// than throwing, so a half-wired portal never collapses the evaluation.
     /// </summary>
     [System.Serializable]
-    public class TexturePortalInNode : Generator, IPortalTyped
+    public class TexturePortalInNode : Generator, IPortalIn
     {
         public override string NodeName { get { return "Texture Portal In"; } }
         public override NodeCategory Category { get { return NodeCategory.Texture; } }
@@ -125,6 +125,14 @@ namespace UniverseCreator.Nodes.Texturing
             resolvedType = PortalRouting.ResolveChannelType<TexturePortalOutNode>(graph, channel, PortType.Layer);
         }
 
+        /// <summary>UC-O01 / UC-A02: resolves this receiver's texture-portal dependency.</summary>
+        /// <param name="graph">Stable graph to inspect; null yields no sender.</param>
+        /// <returns>First enabled texture sender on this channel, or null.</returns>
+        public Generator ResolveSender(Graph graph)
+        {
+            return PortalRouting.FindSender<TexturePortalOutNode>(graph, channel);
+        }
+
         public override Port[] GetInputs() { return SharedPorts.None; }
 
         public override Port[] GetOutputs()
@@ -137,8 +145,15 @@ namespace UniverseCreator.Nodes.Texturing
             return cachedOut;
         }
 
+        /// <summary>Copies the current channel input, or returns a current-type blank when unavailable.</summary>
+        /// <param name="outputIndex">Requested output; this receiver has one output at index zero.</param>
+        /// <param name="tile">Non-null evaluation tile providing graph, field bounds and input access.</param>
+        /// <param name="stop">Optional cancellation token forwarded to upstream evaluation.</param>
+        /// <returns>A copied upstream product or typed blank; no texture or asset state is modified.</returns>
         public override object Generate(int outputIndex, TileData tile, StopToken stop)
         {
+            // UC-O01 / UC-A02: even an empty channel must discard the previous socket type.
+            ResolveType(tile.Graph);
             if (string.IsNullOrEmpty(channel)) return PortalRouting.BlankProduct(resolvedType, tile);
 
             // ReferenceEquals rather than ==: the == operator on a UnityEngine.Object
@@ -146,20 +161,8 @@ namespace UniverseCreator.Nodes.Texturing
             // the general node path. Same guard the height PortalIn uses.
             if (object.ReferenceEquals(tile.Graph, null)) return PortalRouting.BlankProduct(resolvedType, tile);
 
-            // Refresh the carried type from the live sender before falling back or
-            // forwarding, so socket colour and blank shape match the current wiring.
-            ResolveType(tile.Graph);
-
-            TexturePortalOutNode partner = null;
-            foreach (Generator node in tile.Graph.nodes)
-            {
-                TexturePortalOutNode outNode = node as TexturePortalOutNode;
-                if (outNode != null && outNode.channel == channel && !outNode.disabled)
-                {
-                    partner = outNode;
-                    break;
-                }
-            }
+            // UC-O01 / UC-A02: use the same wireless dependency as content hashing.
+            Generator partner = ResolveSender(tile.Graph);
 
             // No partner: a typed blank, not null. A node that vanishes when
             // half-wired is indistinguishable from a node that is broken.

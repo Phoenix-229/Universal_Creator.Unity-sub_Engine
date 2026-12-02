@@ -94,7 +94,7 @@ namespace UniverseCreator.Geology
         public static CoverSample Resolve(LithologyProfile profile, LithoSample bedrock,
                                           float slopeDeg, float valleyFactor01, float windExposure01)
         {
-            if (profile == null || bedrock.unit == null)
+            if (ReferenceEquals(profile, null) || bedrock.unit == null) // UC-T01-06: avoid native object comparisons on a worker.
                 return CoverSample.Bedrock(bedrock.unitIndex, DefaultAlluvialPhi);
 
             float repose = Mathf.Clamp(bedrock.unit.angleOfReposeDeg, 1f, 60f);

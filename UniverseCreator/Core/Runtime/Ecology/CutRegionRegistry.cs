@@ -2,11 +2,12 @@
 //  Universe Creator - Module 3: The Living World
 //  File:    CutRegionRegistry.cs
 //  Purpose: Records the volumes the road system has cut, so vegetation can be kept
-//           out of them (V-23). RoadCityMasterLinker.NotifyCutRegion shipped as a
-//           deliberate no-op; this is what it now notifies.
+//           out of them (V-23). A terrain-shaping plugin's cut (an IUCTerrainShapeProvider
+//           CutOpening, or any system that carves) records the volume here so the next
+//           scatter bake keeps vegetation off it.
 //
-//  WHY A SHARED REGISTRY AND NOT A REFERENCE. The road bridge calls
-//  NotifyCutRegion from Module 6 without holding a reference to the vegetation
+//  WHY A SHARED REGISTRY AND NOT A REFERENCE. A terrain-shaping system records a cut
+//  here without holding a reference to the vegetation
 //  system, and it should not have to hold one - a road does not depend on there
 //  being plants. A shared registry is the honest shape for a fact about the world
 //  that one system reports and another consumes.

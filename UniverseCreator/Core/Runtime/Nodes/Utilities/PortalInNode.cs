@@ -14,7 +14,7 @@ using UnityEngine;
 namespace UniverseCreator.Nodes.Utilities
 {
     [System.Serializable]
-    public class PortalInNode : Generator, IPortalTyped
+    public class PortalInNode : Generator, IPortalIn
     {
         public override string NodeName { get { return "Portal In"; } }
         public override NodeCategory Category { get { return NodeCategory.Utility; } }
@@ -46,6 +46,14 @@ namespace UniverseCreator.Nodes.Utilities
             resolvedType = PortalRouting.ResolveChannelType<PortalOutNode>(graph, channel, PortType.Matrix);
         }
 
+        /// <summary>UC-O01 / UC-A02: resolves this receiver's ordinary-portal dependency.</summary>
+        /// <param name="graph">Stable graph to inspect; null yields no sender.</param>
+        /// <returns>First enabled ordinary sender on this channel, or null.</returns>
+        public Generator ResolveSender(Graph graph)
+        {
+            return PortalRouting.FindSender<PortalOutNode>(graph, channel);
+        }
+
         public override Port[] GetInputs() { return SharedPorts.None; }
 
         public override Port[] GetOutputs()
@@ -58,8 +66,15 @@ namespace UniverseCreator.Nodes.Utilities
             return cachedOut;
         }
 
+        /// <summary>Copies the current channel input, or returns a current-type blank when unavailable.</summary>
+        /// <param name="outputIndex">Requested output; this receiver has one output at index zero.</param>
+        /// <param name="tile">Non-null evaluation tile providing graph, field bounds and input access.</param>
+        /// <param name="stop">Optional cancellation token forwarded to upstream evaluation.</param>
+        /// <returns>A copied upstream product or typed blank; no terrain or asset state is modified.</returns>
         public override object Generate(int outputIndex, TileData tile, StopToken stop)
         {
+            // UC-O01 / UC-A02: even an empty channel must discard the previous socket type.
+            ResolveType(tile.Graph);
             if (string.IsNullOrEmpty(channel))
             {
                 return PortalRouting.BlankProduct(resolvedType, tile);
@@ -73,20 +88,8 @@ namespace UniverseCreator.Nodes.Utilities
                 return PortalRouting.BlankProduct(resolvedType, tile);
             }
 
-            // Refresh the carried type from the live sender so a missing-partner blank
-            // and the socket colour both reflect the current wiring, not a stale value.
-            ResolveType(tile.Graph);
-
-            PortalOutNode partner = null;
-            foreach (Generator node in tile.Graph.nodes)
-            {
-                PortalOutNode outNode = node as PortalOutNode;
-                if (outNode != null && outNode.channel == channel && !outNode.disabled)
-                {
-                    partner = outNode;
-                    break;
-                }
-            }
+            // UC-O01 / UC-A02: use the same wireless dependency as content hashing.
+            Generator partner = ResolveSender(tile.Graph);
 
             if (partner == null)
             {

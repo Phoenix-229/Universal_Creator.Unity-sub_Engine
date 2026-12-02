@@ -201,8 +201,12 @@ namespace UniverseCreator.TerrainSystem
             // WetnessCoupling is the single writer of the wetness global; the manager
             // supplies the numbers and it owns the upload.
             if (w != null)
+            {
+                var local = w.ResolveWeather(); // UC-T08-05: shader rain/humidity follow accepted regional weather, not disconnected authored dials.
                 global::UniverseCreator.Weather.WetnessCoupling.Publish(
-                    w.surfaceWetness, w.rainIntensity, w.humidity);
+                    local.wetness, local.precipitationType == global::UniverseCreator.Weather.WeatherPrecipType.PrecipKind.Snow ? 0 :
+                        local.precipitationMmPerHour / global::UniverseCreator.Weather.AtmoConstants.ConvectiveRainReferenceMmPerH, local.relativeHumidity01);
+            }
             else
                 global::UniverseCreator.Weather.WetnessCoupling.Clear();
         }

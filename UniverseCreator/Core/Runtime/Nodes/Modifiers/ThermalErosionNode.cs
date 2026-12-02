@@ -42,8 +42,12 @@ namespace UniverseCreator.Nodes.Modifiers
                 relax = Mathf.Max(0f, relax)
             };
 
-            Erosion.Thermal(m, settings, null,
-                            stop != null ? (System.Func<bool>)(() => stop.StopRequested) : null);
+            System.Func<bool> isCancelled = stop != null ? (System.Func<bool>)(() => stop.StopRequested) : null;
+#if UNITY_EDITOR && UNITY_EDITOR_WIN
+            Erosion.Thermal(m, settings, null, isCancelled, tile.nativeThermal);
+#else
+            Erosion.Thermal(m, settings, null, isCancelled);
+#endif
         }
     }
 }

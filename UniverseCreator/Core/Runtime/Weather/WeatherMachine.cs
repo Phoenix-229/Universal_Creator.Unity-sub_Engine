@@ -49,17 +49,19 @@ namespace UniverseCreator.Weather
         private WeatherState output;
         private WeatherState blendFrom;
         private WeatherState blendTo;
-        private float transitionStartSeconds;
-        private float lastChangeSeconds;
+        private double transitionStartSeconds, lastChangeSeconds, lastTickSeconds; // UC-T08-06: retain sub-second transitions at large calendar instants.
         private bool initialised;
 
         /// <summary>Uses the default transition and dwell windows.</summary>
         public WeatherMachine()
             : this(AtmoConstants.WeatherTransitionSeconds, AtmoConstants.WeatherMinDwellSeconds) { }
 
-        /// <summary>Both windows are in simulated seconds.</summary>
+        /// <summary>Creates the existing weather smoother with finite nonnegative transition and dwell windows, in simulated seconds.</summary>
+        /// <exception cref="System.ArgumentOutOfRangeException">A window is nonfinite or negative.</exception>
         public WeatherMachine(float transitionSeconds, float minDwellSeconds)
         {
+            if (!ClimateBaselineProduct.Finite(transitionSeconds) || !ClimateBaselineProduct.Finite(minDwellSeconds) || transitionSeconds < 0 || minDwellSeconds < 0)
+                throw new System.ArgumentOutOfRangeException(nameof(transitionSeconds));
             this.transitionSeconds = transitionSeconds;
             this.minDwellSeconds = minDwellSeconds;
         }
@@ -93,9 +95,14 @@ namespace UniverseCreator.Weather
         /// the transition window. Idempotent at a fixed time: called twice with the same
         /// arguments it returns the same snapshot.
         /// </summary>
-        public WeatherState Tick(in WeatherState target, float simSeconds)
+        /// <param name="target">Finite raw local weather from the existing weather adapter.</param>
+        /// <param name="simSeconds">Finite nonnegative absolute simulated seconds, not a delta; backwards time resets to the target.</param>
+        /// <returns>The transitioned weather snapshot.</returns>
+        /// <exception cref="System.ArgumentOutOfRangeException">Time is nonfinite or negative.</exception>
+        public WeatherState Tick(in WeatherState target, double simSeconds)
         {
-            if (!initialised)
+            if (double.IsNaN(simSeconds) || double.IsInfinity(simSeconds) || simSeconds < 0) throw new System.ArgumentOutOfRangeException(nameof(simSeconds));
+            if (!initialised || simSeconds < lastTickSeconds)
             {
                 currentKind = Classify(target);
                 blendFrom = target;
@@ -103,6 +110,7 @@ namespace UniverseCreator.Weather
                 output = target;
                 transitionStartSeconds = simSeconds;
                 lastChangeSeconds = simSeconds;
+                lastTickSeconds = simSeconds;
                 initialised = true;
                 return output;
             }
@@ -121,9 +129,10 @@ namespace UniverseCreator.Weather
             blendTo = target;
 
             float t = transitionSeconds > 0f
-                      ? Mathf.Clamp01((simSeconds - transitionStartSeconds) / transitionSeconds)
+                      ? (float)System.Math.Max(0, System.Math.Min(1, (simSeconds - transitionStartSeconds) / transitionSeconds))
                       : 1f;
             output = Blend(blendFrom, blendTo, Mathf.SmoothStep(0f, 1f, t));
+            lastTickSeconds = simSeconds;
             return output;
         }
 
@@ -133,7 +142,7 @@ namespace UniverseCreator.Weather
         /// since a state, a front kind or a cell index has no half-way value. Wind
         /// direction eases the short way around the compass rather than through north.
         /// </summary>
-        private static WeatherState Blend(in WeatherState a, in WeatherState b, float k)
+        internal static WeatherState Blend(in WeatherState a, in WeatherState b, float k) // UC-T08-06: reuse the existing continuous-field interpolation for regional endpoints.
         {
             WeatherState.Builder o = default;
 

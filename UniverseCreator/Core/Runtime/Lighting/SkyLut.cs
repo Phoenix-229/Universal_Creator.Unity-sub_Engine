@@ -19,7 +19,11 @@ namespace UniverseCreator.TerrainSystem.Lighting
     /// The precomputed-sky table's fixed dimensions and the thresholds that decide
     /// when a fresh bake is worth its cost. The sky changes slowly - the sun creeps,
     /// haze drifts - so re-evaluating the Perez model every pixel every frame spends
-    /// a great deal to show almost the same sky. Baking it into 32x16 texels and
+    /// a great deal to show almost the same sky. RGB stores radiance divided by a
+    /// texture-wide power of two; alpha stores its exponent so bright horizons stay
+    /// finite in half floats and interpolate linearly before the shared reader decodes.
+    /// Each camera also retains one 512-Color CPU bake buffer (8192 bytes).
+    /// Baking it into 32x16 texels and
     /// rebuilding only on a meaningful change turns that into a few small bakes an
     /// hour, which is the whole reason the table exists.
     /// </summary>

@@ -62,7 +62,7 @@ namespace UniverseCreator.TerrainSystem
         // reach here too, where the walk is a harmless no-op on an empty registry.
         private void OnDisable()
         {
-            UCWaterWeatherCoupling.Calm();
+            UCWaterWeatherCoupling.Calm(World); // UC-T08-05: retiring this world's adapter never clears another world's water.
         }
 
         // Edit-mode entry, called from OnEnable and OnValidate in the main file. Applies
@@ -71,7 +71,7 @@ namespace UniverseCreator.TerrainSystem
         private void ApplyWeatherEvent()
         {
             if (weatherDriveEnabled) ApplyWeather();
-            else UCWaterWeatherCoupling.Calm();
+            else UCWaterWeatherCoupling.Calm(World);
         }
 
         /// <summary>
@@ -81,8 +81,7 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         private void ApplyWeather()
         {
-            WeatherState weather = UCWeatherSystemManager.ResolveWeatherFor(transform);
-            UCWaterWeatherCoupling.Apply(in weather);
+            UCWaterWeatherCoupling.Apply(World, UCWeatherSystemManager.FindForWorld(transform));
         }
 
         /// <summary>Editor entry point: storm, freeze and murk the water now, from the

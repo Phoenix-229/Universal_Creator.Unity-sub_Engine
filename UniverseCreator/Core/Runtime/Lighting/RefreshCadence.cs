@@ -41,11 +41,14 @@ namespace UniverseCreator.TerrainSystem.Lighting
         /// the long-run average is exactly the rate. The count is capped at
         /// <paramref name="perFrameCap"/> so a long frame cannot spike the cost; when the
         /// cap bites the unpaid deficit is dropped rather than carried, or it would burst
-        /// on the following frame and re-spike. Non-positive time or rate yields zero.
+        /// on the following frame and re-spike. Non-positive/nonfinite time or rate yields zero without poisoning the carried fraction.
         /// </summary>
         public int ProbesThisFrame(float deltaTime, float probesPerSecond, int perFrameCap)
         {
-            if (deltaTime <= 0f || probesPerSecond <= 0f || perFrameCap <= 0) return 0;
+            if (float.IsNaN(deltaTime) || float.IsInfinity(deltaTime) || float.IsNaN(probesPerSecond) || float.IsInfinity(probesPerSecond) ||
+                deltaTime <= 0f || probesPerSecond <= 0f || perFrameCap <= 0) return 0;
+
+            if ((double)probesPerSecond * deltaTime + carry >= (double)perFrameCap + 1) { carry = 0; return perFrameCap; } // UC-T08-12: avoid overflowing integer conversion on extreme hitches; retain sub-probe carry at the cap.
 
             carry += probesPerSecond * deltaTime;
             int n = Mathf.FloorToInt(carry);

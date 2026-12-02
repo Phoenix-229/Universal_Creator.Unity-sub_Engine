@@ -81,6 +81,8 @@ namespace UniverseCreator.TerrainSystem.Lighting
         public readonly float sunIlluminanceLux;
         public readonly float moonIlluminanceLux;
         public readonly Color moonColor;
+        /// <summary>Lunar beam attenuation 0..1 relative to zenith, from the existing atmospheric extinction model.</summary>
+        public readonly float moonBeamTransmission01;
         public readonly float exposureEv;
 
         // One door in: the derivations run once, in the constructor, so no consumer
@@ -88,7 +90,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
         // what the weather resolves today; the per-parcel altitudes and the per-layer
         // type table are filled by their own steps and land through this same field.
         private AtmosphereState(in WeatherState w, in ClockState clock,
-                                Color groundAlbedoIn, float turbidityBias)
+                                Color groundAlbedoIn, float turbidityBias, float nightFloorLux)
         {
             cloudCoverLow = w.cloudCoverLow;
             cloudCoverMid = w.cloudCoverMid;
@@ -138,24 +140,27 @@ namespace UniverseCreator.TerrainSystem.Lighting
 
             // Moonlight is reflected sunlight: neutral grey at source, never blue. The
             // perceptual blue of night is the eye (S-45), applied to the image downstream.
-            moonColor = MoonLight.ColorLinear();
+            // UC celestial repair: lunar hue and brightness share the solar air-path owner, without counting extinction twice.
+            moonColor = MoonLight.ColorLinear(clock.lunarElevationDeg, turbidity, out moonBeamTransmission01);
 
             float keyLux = ExposureModel.SceneKeyIlluminanceLux(
                 clock.elevationDeg, clock.airMass, turbidity, cloudCoverCombined01,
-                clock.lunarElevationDeg, clock.lunarIlluminatedFraction);
+                clock.lunarElevationDeg, clock.lunarIlluminatedFraction, nightFloorLux);
             exposureEv = ExposureModel.Ev100FromLux(keyLux);
         }
 
         /// <summary>
         /// Gather one frame's sky inputs. <paramref name="groundAlbedo"/> is the linear
-        /// reflectance of the ground under the point (terrain plus snow), and
-        /// <paramref name="turbidityBias"/> the authored per-place haze offset; every
+        /// reflectance of the ground under the point (terrain plus snow),
+        /// <paramref name="turbidityBias"/> the authored per-place haze offset, and
+        /// <paramref name="nightFloorLux"/> the authored night-floor override (0 = physical,
+        /// the default, so an unaware caller gets the genuine starlight-floored night); every
         /// other value is read from the two resolved snapshots.
         /// </summary>
         public static AtmosphereState From(in WeatherState weather, in ClockState clock,
-                                           Color groundAlbedo, float turbidityBias)
+                                           Color groundAlbedo, float turbidityBias, float nightFloorLux = 0f)
         {
-            return new AtmosphereState(in weather, in clock, groundAlbedo, turbidityBias);
+            return new AtmosphereState(in weather, in clock, groundAlbedo, turbidityBias, nightFloorLux);
         }
     }
 }

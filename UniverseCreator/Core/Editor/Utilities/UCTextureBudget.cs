@@ -134,6 +134,7 @@ namespace UniverseCreator.Editor.Utilities
                 { "_BaseMap",           Role.Color  },
                 { "_MainTex",           Role.Color  },
                 { "_BaseColorMap",      Role.Color  },
+                { "_ColorMap",          Role.Color  }, // Content audit: observed ShaderGraph albedo slot; preserve colour-space classification after sample relocation.
                 { "_AlbedoMap",         Role.Color  },
                 { "_DetailAlbedoMap",   Role.Color  },
                 { "_Splat0",            Role.Color  },
@@ -158,6 +159,7 @@ namespace UniverseCreator.Editor.Utilities
                 { "_OcclusionMap",      Role.Data   },
                 { "_AOMap",             Role.Data   },
                 { "_MaskMap",           Role.Data   },
+                { "_ExtraMap",          Role.Data   }, // Content audit: the observed vegetation slot binds a packed mask; report its data import requirements explicitly.
                 { "_Mask0",             Role.Data   },
                 { "_Mask1",             Role.Data   },
                 { "_Mask2",             Role.Data   },
@@ -210,6 +212,8 @@ namespace UniverseCreator.Editor.Utilities
             public int AndroidBefore;
             public bool AndroidOverridden;
             public bool NormalTypeWrong;
+            /// <summary>True when an observed packed _ExtraMap mask is incorrectly sampled as sRGB colour.</summary>
+            public bool PackedMaskSrgbWrong;
             public bool Changed;
         }
 
@@ -281,6 +285,16 @@ namespace UniverseCreator.Editor.Utilities
         /// </summary>
         public static int Apply(bool dryRun, out List<Entry> entries)
         {
+            return Apply(dryRun, out entries, null);
+        }
+
+        /// <summary>Applies or audits the existing mobile policy only for the supplied exact imported asset paths.</summary>
+        /// <param name="dryRun">True reports required changes without writing import settings.</param>
+        /// <param name="entries">Decisions for selected textures; other assets are untouched.</param>
+        /// <param name="assetPaths">Exact Unity paths to include, or null for all Content textures.</param>
+        /// <returns>Number of selected texture importers needing or receiving a correction.</returns>
+        public static int Apply(bool dryRun, out List<Entry> entries, ISet<string> assetPaths)
+        {
             entries = new List<Entry>();
 
             Dictionary<string, string> bindings = BuildBindingMap();
@@ -296,6 +310,7 @@ namespace UniverseCreator.Editor.Utilities
                 for (int i = 0; i < guids.Length; i++)
                 {
                     string path = AssetDatabase.GUIDToAssetPath(guids[i]);
+                    if (assetPaths != null && !assetPaths.Contains(path)) continue; // Owner cleanup: preserve existing Surfaces importers.
                     TextureImporter importer =
                         AssetImporter.GetAtPath(path) as TextureImporter;
 
@@ -325,6 +340,7 @@ namespace UniverseCreator.Editor.Utilities
                     // deliberately NOT done here - there are none in this content.
                     bool needsType = role == Role.Normal &&
                                      importer.textureType != TextureImporterType.NormalMap;
+                    bool needsLinear = role == Role.Data && bindings.TryGetValue(path, out string property) && property == "_ExtraMap" && importer.sRGBTexture;
 
                     Entry e = new Entry
                     {
@@ -335,12 +351,13 @@ namespace UniverseCreator.Editor.Utilities
                         AndroidBefore = android.maxTextureSize,
                         AndroidOverridden = android.overridden,
                         NormalTypeWrong = needsType,
+                        PackedMaskSrgbWrong = needsLinear,
                         Changed = false
                     };
 
                     bool needsCap = !android.overridden || android.maxTextureSize != cap;
 
-                    if ((needsCap || needsType) && !dryRun)
+                    if ((needsCap || needsType || needsLinear) && !dryRun)
                     {
                         if (needsCap)
                         {
@@ -348,14 +365,13 @@ namespace UniverseCreator.Editor.Utilities
                             SetCap(importer, PlatformIos, cap);
                         }
 
-                        if (needsType)
+                        if (needsLinear) importer.sRGBTexture = false; // Observed packed mask: preserve channel values during sampling.
+                        if (needsType || needsLinear)
                         {
-                            importer.textureType = TextureImporterType.NormalMap;
+                            if (needsType) importer.textureType = TextureImporterType.NormalMap;
 
-                            // textureType changes the imported artifact itself, not
-                            // just a build-time ceiling, so this one genuinely has
-                            // to re-encode. Only the handful of mistyped normals pay
-                            // that cost; everything else takes the cheap path below.
+                            // Normal encoding and packed-mask colour space change the imported artifact,
+                            // so these require reimport; a platform ceiling alone uses the cheap write below.
                             importer.SaveAndReimport();
                         }
                         else
@@ -368,7 +384,7 @@ namespace UniverseCreator.Editor.Utilities
                         e.Changed = true;
                         changed++;
                     }
-                    else if (needsCap || needsType)
+                    else if (needsCap || needsType || needsLinear)
                     {
                         changed++;
                     }
@@ -450,14 +466,16 @@ namespace UniverseCreator.Editor.Utilities
                 if (mat == null || mat.shader == null) continue;
 
                 Shader shader = mat.shader;
+                // UC-T02-06/10: GetTexture can crash Unity 6000.5 with headless/imported shaders.
+                // Audit authored bindings without asking the renderer to resolve native defaults.
+                Dictionary<string, Texture> savedTextures = ReadSavedTextureBindings(mat);
                 int count = shader.GetPropertyCount();
                 for (int p = 0; p < count; p++)
                 {
                     if (shader.GetPropertyType(p) != ShaderPropertyType.Texture) continue;
 
                     string prop = shader.GetPropertyName(p);
-                    Texture tex = mat.GetTexture(prop);
-                    if (tex == null) continue;
+                    if (!savedTextures.TryGetValue(prop, out Texture tex) || tex == null) continue;
 
                     string texPath = AssetDatabase.GetAssetPath(tex);
                     if (string.IsNullOrEmpty(texPath)) continue;
@@ -468,6 +486,35 @@ namespace UniverseCreator.Editor.Utilities
             }
 
             return map;
+        }
+
+        /// <summary>UC-T02-06/10: reads authored texture references without renderer access or material mutation.</summary>
+        /// <param name="material">Non-null material inspected on the Editor main thread.</param>
+        /// <returns>Property names and borrowed texture references, including explicitly cleared null bindings.</returns>
+        /// <exception cref="ArgumentNullException">The material is null or destroyed.</exception>
+        /// <exception cref="InvalidOperationException">The installed material serialization layout is unsupported.</exception>
+        internal static Dictionary<string, Texture> ReadSavedTextureBindings(Material material)
+        {
+            if (material == null) throw new ArgumentNullException(nameof(material));
+            var result = new Dictionary<string, Texture>(StringComparer.Ordinal);
+            using (var serialized = new SerializedObject(material))
+            {
+                // The versioned Editor layout is checked explicitly; a failed audit must not look compliant.
+                SerializedProperty bindings = serialized.FindProperty("m_SavedProperties.m_TexEnvs");
+                if (bindings == null || !bindings.isArray)
+                    throw new InvalidOperationException("Cannot inspect saved texture bindings for " + material.name + ".");
+                for (int i = 0; i < bindings.arraySize; i++)
+                {
+                    SerializedProperty entry = bindings.GetArrayElementAtIndex(i);
+                    SerializedProperty name = entry.FindPropertyRelative("first");
+                    SerializedProperty texture = entry.FindPropertyRelative("second.m_Texture");
+                    if (name == null || name.propertyType != SerializedPropertyType.String ||
+                        texture == null || texture.propertyType != SerializedPropertyType.ObjectReference)
+                        throw new InvalidOperationException("Unsupported saved texture entry for " + material.name + ".");
+                    result[name.stringValue] = texture.objectReferenceValue as Texture;
+                }
+            }
+            return result;
         }
 
         /// <summary>
@@ -529,6 +576,7 @@ namespace UniverseCreator.Editor.Utilities
         /// </summary>
         public static bool IsCompliant(Entry e)
         {
+            if (e.PackedMaskSrgbWrong) return false;
             if (e.NormalTypeWrong) return false;
             if (!e.AndroidOverridden) return false;
             return e.AndroidBefore == e.Cap;

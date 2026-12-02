@@ -22,8 +22,10 @@
 //  mountains. ForChunk is cheap precisely because the expensive part - the
 //  tables - is shared rather than copied.
 //
-//  Any scratch buffer a node needs is the node's own, allocated per chunk. A
-//  shared scratch array here would be the one thing in the design that could race.
+//  Any scratch buffer a node needs is the node's own, allocated per chunk. The one
+//  buffer here (surfaceWeightsScratch) is safe for the same reason: this object is
+//  the per-chunk context created by ForChunk, and one chunk's nodes run in sequence.
+//  A shared scratch array in the BAKE-level context would be the race to avoid.
 //
 //  ONE TABLE PER KIND, NOT ONE TABLE. The four prototype kinds are indexed
 //  separately on the terrain: a tree instance's prototypeIndex indexes the tree
@@ -52,6 +54,8 @@
 //  sample from the envelope's own mask against the classifier's field, which is why
 //  a biome matrix appears among the sampler inputs below and the column is gone.
 // -----------------------------------------------------------------------------
+
+using UnityEngine; // Task 39.5: surface preferences clamp weights with Mathf.
 
 namespace UniverseCreator.Ecology
 {
@@ -96,6 +100,51 @@ namespace UniverseCreator.Ecology
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// CTL-4: the prototype slot whose species carries this NAME, or -1 when no slot does.
+        /// Case- and whitespace-insensitive; an empty or null name is -1, never slot 0.
+        /// </summary>
+        /// <remarks>
+        /// WHY THIS LIVES HERE AND NOT IN A NEW PALETTE COMPONENT. CTL-4 asks for nodes to
+        /// reference NAMED asset sets resolved from a registry at bake. That registry already
+        /// exists: `EcoEnvelope.displayName` is the authored name per slot, and this table is
+        /// already "flattened to parallel arrays a worker thread can read" with index i == slot i.
+        /// Adding a separate UCScatterPalette would create a SECOND naming system over the same
+        /// prototypes, and two registries for one set of names is how a node and the applier end
+        /// up disagreeing about which species a name means. So the lookup goes where the names are.
+        ///
+        /// WORKER-SAFE BY CONSTRUCTION. This reads strings and ints only - never a GameObject,
+        /// never any UnityEngine.Object - so it is legal from a node's Generate on a Task thread,
+        /// which is the constraint that rules out resolving against the live library instead
+        /// (ObjectScatterNode's header records the same rule: only Count may be read there).
+        ///
+        /// WHY NAMES ARE WORTH IT. A node authors an integer slot today, and ScatterApplier's own
+        /// header warns that deleting a prefab shifts every later slot - so a graph silently plants
+        /// a different species. A name survives insertion, deletion and reordering.
+        /// </remarks>
+        public int FindSlotByName(string speciesName)
+        {
+            if (string.IsNullOrEmpty(speciesName)) return -1;
+            if (envelopes == null || count <= 0) return -1;
+
+            string wanted = speciesName.Trim();
+            if (wanted.Length == 0) return -1;
+
+            int n = count < envelopes.Length ? count : envelopes.Length;
+
+            for (int i = 0; i < n; i++)
+            {
+                EcoEnvelope eco = envelopes[i];
+                if (eco == null || string.IsNullOrEmpty(eco.displayName)) continue;
+
+                if (string.Equals(eco.displayName.Trim(), wanted,
+                                  System.StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+
+            return -1;
         }
     }
 
@@ -174,6 +223,80 @@ namespace UniverseCreator.Ecology
         /// world with no water - both of which the sampler reads as "no hydrology field".
         /// </summary>
         public HydroField hydro;
+        private TerrainSystem.WorldGraphWaterInput acceptedWater; // UC-T06-11: per-tile immutable accepted water, attached again after the lazy sampler bind.
+
+        // Task 39.5: the accepted named-layer control map, attached per chunk before the worker runs.
+        // Null means the graph authored no surface preferences and none were captured, so every
+        // species keeps its legacy chance and nothing about placement changes.
+        private UniverseCreator.Nodes.WorldGraphGround surface;
+        private readonly float[] surfaceWeightsScratch = new float[64];
+        private int surfaceSkipped;
+        private string surfaceSkippedNames;
+
+        /// <summary>Task 39.5: true when the captured control map can answer a preference.</summary>
+        internal bool HasSurfaceCapture => surface != null && surface.HasTerrainLayers;
+
+        /// <summary>Task 39.5: bound on the main thread from the tile's captured accepted control map.</summary>
+        internal void AttachSurface(UniverseCreator.Nodes.WorldGraphGround ground) { surface = ground; }
+
+        /// <summary>Task 39.5: reports the first skipped species and their required layers for the preview/status.</summary>
+        internal string SurfaceDiagnostic => surfaceSkipped == 0 ? null
+            : surfaceSkipped + " species skipped for unavailable required surface layers (" + surfaceSkippedNames + ")";
+
+        /// <summary>
+        /// Task 39.5: the species' relative chance under the local named-layer weights.
+        /// Preferences blend, so a 50/50 grass/rock boundary multiplies by half the grass affinity
+        /// instead of switching species on a line. A species with no preferences, or a graph with
+        /// no captured map, returns 1 - the documented fallback for mixes without surface rules.
+        /// </summary>
+        internal float SurfaceFactor(EcoEnvelope eco, float x, float z, out bool missingRequired)
+        {
+            missingRequired = false;
+            if (eco?.surfacePreferences == null || eco.surfacePreferences.Length == 0 || !HasSurfaceCapture) return 1f;
+
+            surface.SampleLayerWeights(x, z, surfaceWeightsScratch, out int slots);
+            float factor = 0f;
+            for (int i = 0; i < eco.surfacePreferences.Length; i++)
+            {
+                SurfacePreference preference = eco.surfacePreferences[i];
+                if (string.IsNullOrEmpty(preference.layerName)) continue;
+                int slot = surface.FindTerrainLayer(preference.layerName, out bool ambiguous);
+                if (slot < 0 || ambiguous || slot >= slots)
+                {
+                    if (preference.required) { missingRequired = true; return 0f; }
+                    continue;
+                }
+                factor += surfaceWeightsScratch[slot] * Mathf.Clamp01(preference.affinity);
+            }
+            return Mathf.Clamp01(factor);
+        }
+
+        /// <summary>Task 39.5: bounded record of a species skipped for an unavailable required layer.</summary>
+        internal void NoteSurfaceSkip(EcoEnvelope eco)
+        {
+            surfaceSkipped++;
+            if (surfaceSkipped > 3) return;
+            string name = eco != null && !string.IsNullOrEmpty(eco.displayName) ? eco.displayName : "<unnamed>";
+            surfaceSkippedNames = surfaceSkippedNames == null ? name : surfaceSkippedNames + ", " + name;
+        }
+
+        /// <summary>Task 39.5: true when any described species authors a surface preference, so the bake captures the control map.</summary>
+        internal bool DescribesSurfacePreferences()
+        {
+            return TableDescribes(trees) || TableDescribes(shrubs) || TableDescribes(details) || TableDescribes(objects);
+
+            static bool TableDescribes(SpeciesTable table)
+            {
+                if (table?.envelopes == null) return false;
+                int count = Mathf.Min(table.count, table.envelopes.Length);
+                for (int i = 0; i < count; i++)
+                {
+                    EcoEnvelope eco = table.envelopes[i];
+                    if (eco != null && eco.surfacePreferences != null && eco.surfacePreferences.Length > 0) return true;
+                }
+                return false;
+            }
+        }
 
         /// <summary>
         /// A context for one chunk that shares this one's species tables. The tables
@@ -229,6 +352,7 @@ namespace UniverseCreator.Ecology
         ///
         /// Call from the evaluating thread. Chunks do not share a context, and the
         /// nodes within one chunk run in sequence, so no lock is needed here.
+        /// The captured canopyCompetition flag gates binding, sampled shade and cross-layer deposits; disabled contexts allocate no canopy grid.
         /// </summary>
         public void EnsureBound(Matrix height)
         {
@@ -241,8 +365,21 @@ namespace UniverseCreator.Ecology
             // filled progressively as species are placed, so it has to exist before
             // it has anything in it. Empty reads as full daylight, which is the right
             // answer before any canopy has been deposited.
-            if (canopy == null) canopy = new CanopyLightGrid();
-            sampler.AttachCanopy(canopy);
+            if (settings.canopyCompetition && canopy == null) canopy = new CanopyLightGrid(); // UC-T08-15: the authored canopy switch owns actual work.
+
+            // §4O item 3 (cross-layer occupancy). The grid was created but NEVER bound,
+            // so its backing arrays were null: Deposit early-returned and TotalLai read a
+            // flat zero - canopy occlusion was scaffolded but dead, which is why tree shade
+            // never thinned the undergrowth beneath it. Bind it to this chunk's own extent
+            // (per-chunk, never shared - the stated design) so a crown deposited by the tree
+            // pass is visible to the shrub and grass passes that sample afterwards. Binding
+            // alone changes nothing - an empty bound grid still reads as full daylight; it is
+            // the deposits in SpeciesAssignment that make undergrowth feel the canopy.
+            if (settings.canopyCompetition && height != null && !canopy.IsBound)
+                canopy.Bind(height.worldPos.x, height.worldPos.z,
+                            height.worldSize.x, height.worldSize.z);
+
+            sampler.AttachCanopy(settings.canopyCompetition ? canopy : null);
 
             // The chunk climate, when a weather branch produced one. Null is benign:
             // the sampler reads it as "use the resolved settings' annual precip", which
@@ -255,6 +392,7 @@ namespace UniverseCreator.Ecology
             // which is exactly the pre-W1 behaviour. When present it clears the Water
             // missing bit and becomes the real source of shore distance and salt.
             sampler.AttachHydrology(hydro);
+            sampler.AttachAcceptedWater(acceptedWater); // UC-T06-11: Bind recomputes missing-channel flags; accepted geometry retains priority.
 
             // V-17. Bound off the world seed, never off a chunk index - a grove that
             // restarted at each chunk boundary is the artefact this whole file guards
@@ -283,6 +421,8 @@ namespace UniverseCreator.Ecology
                                     UniverseCreator.Nodes.TileData tile,
                                     UniverseCreator.Nodes.StopToken stop)
         {
+            if (tile?.worldGraphGround?.Water != null) // UC-T06-11: companion graphs consume accepted triangle coverage instead of deriving a second water world.
+            { acceptedWater = tile.worldGraphGround.Water; if (sampler == null) sampler = new EnvironmentSampler(); sampler.AttachAcceptedWater(acceptedWater); return; }
             if (hydro != null) return;
             if (consumer == null || tile == null) return;
 
@@ -296,7 +436,7 @@ namespace UniverseCreator.Ecology
                 UniverseCreator.Nodes.SeaLevelFloor.DefaultResolution, 0f, false, stop);
             if (wd == null) return;
 
-            hydro = HydroField.For(wd, settings.seaLevelY);
+            hydro = HydroField.For(wd, settings.seaLevelY, tile.RunId); // UC-T03-09: only this captured revision's accepted river context is visible.
 
             // If the sampler already bound before hydrology was resolved, attach now so
             // this chunk still reads real water rather than the empty-probe fallback.

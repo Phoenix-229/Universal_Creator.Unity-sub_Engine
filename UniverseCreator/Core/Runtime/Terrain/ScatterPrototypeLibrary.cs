@@ -60,6 +60,8 @@ namespace UniverseCreator.TerrainSystem
     [System.Serializable]
     public class TreePrototypeDef
     {
+        /// <summary>UC-T06-06: serialized prototype identity, initialized on creation and retained when this roster entry moves; missing/duplicate legacy IDs require explicit initialization/migration.</summary>
+        [HideInInspector] public string persistentId = System.Guid.NewGuid().ToString("N");
         public GameObject prefab;
 
         [Tooltip("How far wind bends this tree. 0 is rigid. This is the only wind input "
@@ -84,6 +86,24 @@ namespace UniverseCreator.TerrainSystem
         [Tooltip("Relative selection weight when a node picks between prototypes.")]
         public float weight = 1f;
 
+        /// <summary>
+        /// DEF-6. The prefab's OWN height in metres as it was modelled, measured from its mesh
+        /// bounds. 0 = not measured yet. Runtime cache only, never serialized: it is a fact about
+        /// the buyer's prefab, not about our asset.
+        ///
+        /// WHY THIS IS MEASURED AND NEVER ASSUMED. `TreeInstance.heightScale` is a MULTIPLIER on
+        /// the prefab's modelled size, so "make this tree 20 m tall" is only expressible as
+        /// `20 / (native height)`. That divisor is a property of the buyer's own model, and this
+        /// package's hard rule is that no asset's size, path, filename or format may be assumed in
+        /// code - content slots ship EMPTY and the buyer brings their own. So it is read off the
+        /// mesh at registration time and cached, which also means a buyer swapping a 6 m prefab for
+        /// a 30 m one gets correctly-sized trees without touching a dial.
+        /// </summary>
+        [System.NonSerialized] public float nativeHeightM;
+
+        /// <summary>UC-T06-08: optional full-key size/yaw variation in addition to existing trunk ranges and species allometry.</summary>
+        public ScatterPrototypeVariation variation = new ScatterPrototypeVariation();
+
         // The altitude band and maxSlope above are the author's hard override and
         // they stay: existing worlds have them authored, and an author is entitled
         // to say "not here" regardless of what the ecology concludes. This is the
@@ -102,6 +122,8 @@ namespace UniverseCreator.TerrainSystem
     [System.Serializable]
     public class ShrubPrototypeDef
     {
+        /// <summary>UC-T06-06: serialized prototype identity, independent of its roster index; duplicate IDs are rejected.</summary>
+        [HideInInspector] public string persistentId = System.Guid.NewGuid().ToString("N");
         public GameObject prefab;
 
         [Tooltip("Relative selection weight when a node picks between prototypes.")]
@@ -160,6 +182,9 @@ namespace UniverseCreator.TerrainSystem
         [Range(0f, 1f)]
         public float normalAlignment = 0.35f;
 
+        /// <summary>UC-T06-08: optional full-key size/yaw variation; legacy/null settings retain the node's authored variation.</summary>
+        public ScatterPrototypeVariation variation = new ScatterPrototypeVariation();
+
         [Tooltip("Rejected on ground steeper than this, in degrees.")]
         public float maxSlope = 40f;
 
@@ -177,11 +202,17 @@ namespace UniverseCreator.TerrainSystem
     [System.Serializable]
     public class DetailPrototypeDef
     {
+        /// <summary>UC-T06-06: serialized prototype identity, independent of its roster index; duplicate IDs are rejected.</summary>
+        [HideInInspector] public string persistentId = System.Guid.NewGuid().ToString("N");
         [Tooltip("Mesh prototype. Takes precedence over the billboard texture.")]
         public GameObject prefabMesh;
 
         [Tooltip("Billboard texture, used when no mesh prototype is set.")]
         public Texture2D billboardTexture;
+
+        // Task 39.2: keep the same source precedence in rendering, slot mapping and authoring.
+        /// <summary>Returns the borrowed mesh prefab or billboard texture for this detail, or null for an empty slot.</summary>
+        internal UnityEngine.Object RenderSource => prefabMesh != null ? (UnityEngine.Object)prefabMesh : billboardTexture;
 
         [Tooltip("Instances per square metre at full mask weight.")]
         public float densityPerSquareMetre = 4f;
@@ -195,8 +226,17 @@ namespace UniverseCreator.TerrainSystem
         public Color healthyColour = new Color(0.35f, 0.55f, 0.2f, 1f);
         public Color dryColour = new Color(0.55f, 0.5f, 0.25f, 1f);
 
-        [Tooltip("Lays the billboard against the surface instead of standing it upright.")]
-        public bool alignToGround;
+        [Tooltip("Lays the billboard against the surface instead of standing it upright. ON for a "
+               + "new prototype: grass stood bolt upright on a hillside lifts its base off the "
+               + "ground on the downhill side, which reads as hanging. Existing prototypes keep "
+               + "whatever was saved.")]
+        public bool alignToGround = true;
+
+        [Tooltip("How far this leans with the slope when Align To Ground is on, 0-1. Not binary on "
+               + "purpose: 1 lays a blade flat on a steep hill, which looks pressed down, while a "
+               + "partial lean keeps the blade standing yet seats its base on the ground.")]
+        [Range(0f, 1f)]
+        public float groundAlignStrength = 0.6f;
 
         [Tooltip("GPU instancing for the detail mesh. Off falls back to per-patch batching.")]
         public bool useInstancing = true;
@@ -233,6 +273,8 @@ namespace UniverseCreator.TerrainSystem
     [System.Serializable]
     public class ObjectPrototypeDef
     {
+        /// <summary>UC-T06-06: serialized prototype identity, independent of its roster index; duplicate IDs are rejected.</summary>
+        [HideInInspector] public string persistentId = System.Guid.NewGuid().ToString("N");
         public GameObject prefab;
 
         [Tooltip("Relative selection weight when a node picks between prototypes.")]
@@ -243,6 +285,9 @@ namespace UniverseCreator.TerrainSystem
 
         [Tooltip("Tilts the object toward the surface normal, 0-1.")]
         public float normalAlignment = 1f;
+
+        /// <summary>UC-T06-08: optional full-key size/yaw variation, retaining prototype selection and existing deposit sizing.</summary>
+        public ScatterPrototypeVariation variation = new ScatterPrototypeVariation();
 
         [Tooltip("Marks the spawned object static. Only meaningful for GameObject spawns.")]
         public bool markStatic = true;

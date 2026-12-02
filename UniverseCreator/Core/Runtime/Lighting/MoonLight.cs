@@ -12,6 +12,7 @@
 // -----------------------------------------------------------------------------
 
 using UnityEngine;
+using UniverseCreator.Weather; // UC celestial repair: use the existing clock's atmospheric air-path calculation.
 
 namespace UniverseCreator.TerrainSystem.Lighting
 {
@@ -33,6 +34,33 @@ namespace UniverseCreator.TerrainSystem.Lighting
             Color sun = SkyModel.Blackbody(LightingConstants.DaylightSunKelvin);
             Vector3 a = LightingConstants.MoonAlbedoGrey;
             return new Color(sun.r * a.x, sun.g * a.y, sun.b * a.z, 1f);
+        }
+
+        /// <summary>Applies the shared atmospheric path to the lunar spectrum and its zenith-relative beam strength.</summary>
+        /// <param name="elevationDeg">Finite lunar elevation in degrees; a below-horizon body uses the horizon air path.</param>
+        /// <param name="turbidity">Finite atmospheric turbidity, at least one.</param>
+        /// <param name="beamTransmission01">Output 0..1 beam attenuation relative to the same atmosphere at zenith; preserves the full-moon lux anchor.</param>
+        /// <returns>Linear source colour after extinction; callers normalize hue separately from beam intensity. Horizon/cloud occlusion is applied by the existing driver.</returns>
+        internal static Color ColorLinear(float elevationDeg, float turbidity, out float beamTransmission01)
+        {
+            // UC celestial repair: a low moon crosses the same longer, redder air path as the sun.
+            Vector3 transmission = SkyModel.AtmosphericTransmittance(ClockMath.AirMass(Mathf.Max(0, elevationDeg)), turbidity);
+            float zenithTransmission = SkyModel.AtmosphericTransmittance(ClockMath.AirMass(90), turbidity).y;
+            beamTransmission01 = Mathf.Clamp01(transmission.y / Mathf.Max(zenithTransmission, 1e-8f));
+            Color source = ColorLinear();
+            return new Color(source.r * transmission.x, source.g * transmission.y, source.b * transmission.z, 1);
+        }
+
+        /// <summary>Computes the visible area of a uniform lunar disc crossing the flat astronomical horizon.</summary>
+        /// <param name="elevationDeg">Finite centre elevation in degrees.</param>
+        /// <param name="diameterDeg">Finite nonnegative angular diameter in degrees; zero disables the disc.</param>
+        /// <returns>Visible fraction 0..1, continuous at moonrise and moonset; terrain/cloud occlusion remains renderer-owned.</returns>
+        internal static float HorizonVisibility01(float elevationDeg, float diameterDeg)
+        {
+            // UC celestial repair: circular-segment area avoids switching a full directional beam on at zero altitude.
+            if (diameterDeg <= 0) return 0;
+            float height = Mathf.Clamp(2 * elevationDeg / diameterDeg, -1, 1);
+            return (Mathf.Acos(-height) + height * Mathf.Sqrt(Mathf.Max(0, 1 - height * height))) / Mathf.PI;
         }
 
         /// <summary>

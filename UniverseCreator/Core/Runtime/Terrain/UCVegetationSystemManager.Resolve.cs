@@ -72,11 +72,15 @@ namespace UniverseCreator.TerrainSystem
         /// lighting manager to a different child is picked up rather than cached
         /// against the old one.
         /// </summary>
+        /// <remarks>UC-T06-09: advances the runtime placement-invalidation count and invalidates cached climate/season solves; it does not execute a graph.</remarks>
+        /// <exception cref="System.OverflowException">The runtime placement revision counter is exhausted.</exception>
         public void MarkSettingsDirty()
         {
+            placementRevision = checked(placementRevision + 1); // UC-T06-09: explicit placement invalidation stays independent of clock/tint refreshes.
             hasCachedSettings = false;
             cachedWeather = null;
             cachedLighting = null;
+            seasonSolvesValid = false;
         }
 
         /// <summary>
@@ -103,6 +107,7 @@ namespace UniverseCreator.TerrainSystem
         /// hierarchy search are two things to fix when the hierarchy changes.
         ///
         /// A world with no vegetation manager is a normal world, so null is silent.
+        /// UC-T01-06/07: only managers whose nearest world is this owner are eligible, including inactive children.
         /// </summary>
         public static UCVegetationSystemManager ForWorld(Transform member)
         {
@@ -111,7 +116,16 @@ namespace UniverseCreator.TerrainSystem
             UniverseCreatorObject world = member.GetComponentInParent<UniverseCreatorObject>();
             Transform search = world != null ? world.transform : member;
 
-            return search.GetComponentInChildren<UCVegetationSystemManager>(true);
+            return FindOwnedManager<UCVegetationSystemManager>(search, world);
+        }
+
+        // UC-T01-06/07: resolve once per bake/cache refresh; never let nested worlds provide sibling inputs.
+        private static T FindOwnedManager<T>(Transform search, UniverseCreatorObject world) where T : Component
+        {
+            T[] candidates = search.GetComponentsInChildren<T>(true);
+            for (int i = 0; i < candidates.Length; i++)
+                if (candidates[i].GetComponentInParent<UniverseCreatorObject>() == world) return candidates[i];
+            return null;
         }
 
         // =====================================================================
@@ -127,11 +141,11 @@ namespace UniverseCreator.TerrainSystem
         {
             get
             {
-                if (cachedWeather != null) return cachedWeather;
+                if (cachedWeather != null && cachedWeather.GetComponentInParent<UniverseCreatorObject>() == World) return cachedWeather;
 
                 UniverseCreatorObject world = World;
                 Transform search = world != null ? world.transform : transform;
-                cachedWeather = search.GetComponentInChildren<UCWeatherSystemManager>(true);
+                cachedWeather = FindOwnedManager<UCWeatherSystemManager>(search, world);
                 return cachedWeather;
             }
         }
@@ -141,11 +155,11 @@ namespace UniverseCreator.TerrainSystem
         {
             get
             {
-                if (cachedLighting != null) return cachedLighting;
+                if (cachedLighting != null && cachedLighting.GetComponentInParent<UniverseCreatorObject>() == World) return cachedLighting;
 
                 UniverseCreatorObject world = World;
                 Transform search = world != null ? world.transform : transform;
-                cachedLighting = search.GetComponentInChildren<UCLightingSystemManager>(true);
+                cachedLighting = FindOwnedManager<UCLightingSystemManager>(search, world);
                 return cachedLighting;
             }
         }
@@ -187,8 +201,9 @@ namespace UniverseCreator.TerrainSystem
         /// no ocean resolves to 0, which makes the altitude fields plain world Y
         /// rather than silently disabling them.
         ///
-        /// The highest ocean wins if a world somehow has two, matching how the
-        /// water query resolves overlapping bodies.
+        /// UC-T01-06/07: only active oceans with this manager's nearest world owner
+        /// are considered. The highest ocean in that world wins; standalone managers
+        /// consider standalone volumes only.
         /// </summary>
         public float SeaLevelY
         {
@@ -196,12 +211,14 @@ namespace UniverseCreator.TerrainSystem
             {
                 float level = 0f;
                 bool found = false;
+                UniverseCreatorObject world = World;
 
                 System.Collections.Generic.IReadOnlyList<UCWaterVolume> all = UCWaterVolume.All;
                 for (int i = 0; i < all.Count; i++)
                 {
                     UCWaterVolume v = all[i];
                     if (v == null || v.kind != UCWaterVolume.BodyKind.Ocean) continue;
+                    if (!v.isActiveAndEnabled || v.GetComponentInParent<UniverseCreatorObject>() != world) continue;
 
                     if (!found || v.surfaceLevel > level)
                     {
@@ -491,18 +508,19 @@ namespace UniverseCreator.TerrainSystem
                 if (weather.deriveTemperatureFromLatitude)
                     s.seaLevelMeanTempC = ThermalEquivalence.SeaLevelMeanTempC(
                         s.latitudeDeg, weather.equatorTemperatureCelsius);
+                s.seaLevelMeanTempC += weather.BaselineTemperatureBiasC; // UC-T05-04: add early baseline once, after latitude resolution and outside dynamic weather.
 
                 // W-05. Both inputs of the line above, carried so a chunk in a world
                 // that spans latitude can re-run it for its own latitude on a worker
                 // thread. Carried whether or not the flag is set, so that turning it
                 // on does not need a different resolve path.
                 s.deriveTemperatureFromLatitude = weather.deriveTemperatureFromLatitude;
-                s.equatorMeanTempC = weather.equatorTemperatureCelsius;
+                s.equatorMeanTempC = weather.equatorTemperatureCelsius + weather.BaselineTemperatureBiasC;
 
                 s.annualTempHalfAmplitudeC = weather.annualTempHalfAmplitudeCelsius;
                 s.diurnalTempRangeC = weather.diurnalTempRangeCelsius;
                 s.continentality = weather.continentality;
-                s.annualPrecipMm = weather.annualPrecipitationMm;
+                s.annualPrecipMm = weather.ResolvedAnnualPrecipitationMm;
             }
             else
             {
@@ -563,6 +581,11 @@ namespace UniverseCreator.TerrainSystem
             s.avalanche = enableAvalanche;
             s.avalancheMinSlopeDeg = avalancheMinSlopeDegrees;
             s.krummholz = enableKrummholz;
+            s.ageSizeVariation = Mathf.Clamp01(ageSizeVariation);
+            s.seedlingSizeFraction = Mathf.Clamp01(seedlingSizeFraction);
+            s.antiRepeatRadiusM = Mathf.Max(0f, antiRepeatRadiusM);
+            s.antiRepeatStrength = Mathf.Clamp01(antiRepeatStrength);
+            s.assertBareGround = assertBareGround;
 
             // ---- Hard gates -------------------------------------------------
 
@@ -584,6 +607,14 @@ namespace UniverseCreator.TerrainSystem
             s.treeSpacingM = ResolvedTreeSpacingMetres;
             s.candidatesPerM2 = candidatesPerSquareMetre;
             s.maxInstancesPerCell = maxInstancesPerCell;
+
+            // T7: a per-cell ceiling of 20000 - or -1 for "unlimited" - can put a phone
+            // out of memory on a dense cell. On a mobile platform, cap the resolved
+            // ceiling to the device floor so a buyer's authored value can never exceed
+            // what the minimum target can hold; desktop keeps the authored value.
+            if (Application.isMobilePlatform)
+                s.maxInstancesPerCell = MobileCappedInstancesPerCell(s.maxInstancesPerCell);
+
             s.shadowCasterDistanceM = shadowCasterDistanceMetres;
 
             // ---- Season -----------------------------------------------------

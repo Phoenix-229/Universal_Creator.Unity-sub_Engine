@@ -66,10 +66,20 @@ namespace UniverseCreator.Ecology
         /// candidate rather than once per species per candidate, and duplicating
         /// them would mean two places to change when the author moves one slider.
         /// </summary>
+        /// <param name="eco">Species envelope in its documented degrees, metres and normalized ranges; null, disabled or invalid envelopes score zero.</param>
+        /// <param name="site">Worker-owned environment record; invalid or nonfinite channels score zero.</param>
+        /// <returns>Finite suitability in [0,1]; no side effects or retries.</returns>
         public static float Evaluate(EcoEnvelope eco, in EnvironmentSample site)
         {
+            // UC-T06-04: NaN comparisons otherwise bypass hard exclusions and poison weighted selection.
+            return site.IsValidForHabitat() ? EvaluateValidSite(eco, in site) : 0f;
+        }
+
+        // UC-T06-04: SpeciesSelector validates the site once per candidate, rather than once per prototype.
+        internal static float EvaluateValidSite(EcoEnvelope eco, in EnvironmentSample site)
+        {
             // A hole in a species list is an authoring accident, not a crash.
-            if (eco == null || !eco.enabled) return 0f;
+            if (eco == null || !eco.enabled || !HasValidHabitatParameters(eco)) return 0f;
 
             // ---- 1. Hard rejects, cheapest first ----------------------------
 
@@ -79,8 +89,22 @@ namespace UniverseCreator.Ecology
             if (site.warmestMonthTempC > eco.tempLethalMaxC) return 0f;
 
             // Korner's treeline: what decides whether wood can be grown is the
-            // warmth of the warmest month, not the year's average.
-            if (site.warmestMonthTempC < eco.warmestMonthMinC) return 0f;
+            // warmth of the warmest month, not the year's average. A bare compare
+            // draws it as a contour line; with softening on (trees only) it becomes
+            // the krummholz band - presence ramps across the warmest-month band, so
+            // the line follows the ground and frays. Shrubs survive above it, so the
+            // band is a tree concern and the hard compare stands for everything else.
+            float fTreeline = 1f;
+            if (eco.treelineSoftening && eco.lifeForm == LifeForm.Tree)
+            {
+                float band = EcoConstants.EcotoneTreelineBandC;
+                if (site.warmestMonthTempC < eco.warmestMonthMinC - band) return 0f;
+                fTreeline = Ecotone.Ramp(
+                    site.warmestMonthTempC,
+                    eco.warmestMonthMinC - band,
+                    eco.warmestMonthMinC + band);
+            }
+            else if (site.warmestMonthTempC < eco.warmestMonthMinC) return 0f;
 
             if (site.frostFreeFraction < eco.frostFreeFractionMin) return 0f;
 
@@ -154,6 +178,12 @@ namespace UniverseCreator.Ecology
 
             // ---- 4. Multiplicative stress penalties -------------------------
 
+            // Krummholz: inside the treeline band a tree is present but failing,
+            // and the ramp above is how much vigour the cold has left it. A stress,
+            // not a need - so it scales the site rather than capping it, and sits
+            // with the other stresses. 1 for everything but a softened tree.
+            suitability *= fTreeline;
+
             suitability *= AspectFactor(eco, in site);
             suitability *= CurvatureFactor(eco, in site);
 
@@ -169,8 +199,36 @@ namespace UniverseCreator.Ecology
             suitability *= StressFactor(site.snowLoadKgPerM2, eco.snowLoadMaxKgPerM2);
             suitability *= BrowseFactor(site.browsePressure, eco.browseTolerance);
 
-            return Mathf.Clamp01(suitability);
+            return Finite(suitability) ? Mathf.Clamp01(suitability) : 0f;
         }
+
+        /// <summary>UC-T06-04: checks the authored values consumed by habitat scoring, without inspecting Unity objects.</summary>
+        /// <param name="eco">Species envelope; field units and negative opt-out sentinels follow EcoEnvelope.</param>
+        /// <returns>False for null, nonfinite or inverted active bounds and negative tolerance widths; true otherwise. Does not alter saved authoring.</returns>
+        public static bool HasValidHabitatParameters(EcoEnvelope eco)
+        {
+            return eco != null && Finite(eco.tempLethalMinC) && Finite(eco.tempLethalMaxC) &&
+                eco.tempLethalMinC <= eco.tempLethalMaxC && Finite(eco.warmestMonthMinC) &&
+                Finite(eco.frostFreeFractionMin) && Finite(eco.gddMinRequired) &&
+                (!eco.useAbsoluteAltitude || (Finite(eco.minAltitudeM) && Finite(eco.maxAltitudeM) && eco.minAltitudeM <= eco.maxAltitudeM)) &&
+                Finite(eco.rockinessMax) && Finite(eco.soilDepthMinM) && Finite(eco.saltTolerance) &&
+                Finite(eco.windExposureMax) && Finite(eco.snowLoadMaxKgPerM2) &&
+                Finite(eco.aridityMin) && Finite(eco.aridityMax) && eco.aridityMin <= eco.aridityMax &&
+                Finite(eco.tempOptimumC) && Width(eco.tempToleranceC) &&
+                Finite(eco.moistureOptimum) && Width(eco.moistureTolerance) && Finite(eco.droughtTolerance) &&
+                Finite(eco.precipOptimumMm) && Width(eco.precipToleranceMm) &&
+                Finite(eco.twiOptimum) && Width(eco.twiTolerance) &&
+                Finite(eco.slopeOptimumDeg) && Width(eco.slopeToleranceDeg) &&
+                Finite(eco.soilFertilityOptimum) && Width(eco.soilFertilityTolerance) &&
+                Finite(eco.aspectPreferenceDeg) && Finite(eco.aspectStrength) && Finite(eco.curvaturePreference) &&
+                Finite(eco.shadeTolerance) && Finite(eco.browseTolerance) && Finite(eco.floodTolerance) &&
+                Width(eco.submergedDepthRangeM.x) && Width(eco.submergedDepthRangeM.y) && eco.submergedDepthRangeM.x <= eco.submergedDepthRangeM.y &&
+                Finite(eco.waterTableMaxDepthM) && Width(eco.distanceToWaterMinM) && Finite(eco.distanceToWaterMaxM) &&
+                (eco.distanceToWaterMaxM < 0 || eco.distanceToWaterMinM <= eco.distanceToWaterMaxM);
+        }
+
+        private static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+        private static bool Width(float value) => Finite(value) && value >= 0;
 
         /// <summary>
         /// One-sided warmth curve. A species with no stated requirement is

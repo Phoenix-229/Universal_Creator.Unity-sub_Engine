@@ -48,8 +48,10 @@ namespace UniverseCreator.Editor.Inspectors
     [CanEditMultipleObjects]
     public class UCLightingSystemManagerInspector : UnityEditor.Editor
     {
+        /// <summary>Shows graph assignment for an unconfigured owning world; otherwise exposes the saved lighting controls.</summary>
         public override void OnInspectorGUI()
         {
+            if (UCInspectorUI.DrawMissingTerrainGraph(targets)) return; // UC repair 31: share the parent assignment gate.
             UCInspectorUI.HeaderBar("Lighting System", "d_Light Icon",
                 UCInspectorUI.HeaderAmber, "settings live · tier resolved");
 
@@ -64,6 +66,10 @@ namespace UniverseCreator.Editor.Inspectors
 
             serializedObject.Update();
             SerializedObject so = serializedObject;
+
+            // UC-T08-15.11: expose the same world binding used by vegetation, without a second graph reference.
+            if (targets.Length == 1)
+                Section("LightingGraph", "Lighting Graph", () => DrawGraphAuthoring((UCLightingSystemManager)target));
 
             Section("TimeAndSun", "Time and Sun", () =>
             {
@@ -81,19 +87,34 @@ namespace UniverseCreator.Editor.Inspectors
                 Field(so, "settings.moonInclinationDeg");
                 Field(so, "settings.sunDiscSizeDeg");
                 Field(so, "settings.moonDiscSizeDeg");
+                Field(so, "settings.enableStars"); // UC celestial repair: saved controls at their actual sky Inspector location.
+                Field(so, "settings.starBrightness");
+                // UC repair 34: glare and horizon warmth are automatic; legacy saved fields have no runtime consumers.
             });
 
-            Section("Clouds", "Clouds", () => Field(so, "settings.cloudShadowScale"));
+            Section("Clouds", "Clouds", () => {
+                Field(so, "settings.cloudSoftensShadows"); // UC-T08-08: cheaper cover softness; high tiers also use bounded planar shadow cookies.
+                Field(so, "settings.cloudShadowScale");
+            });
 
             Section("Exposure", "Exposure and Tonemapping",
-                () => Field(so, "settings.exposureMode"));
+                () => {
+                    Field(so, "settings.enableModuleTonemapping"); // UC midday repair: expose the existing opt-in, with serialized Undo handling.
+                    Field(so, "settings.exposureMode");
+                    if (so.FindProperty("settings.exposureMode").hasMultipleDifferentValues ||
+                        so.FindProperty("settings.exposureMode").enumValueIndex == (int)ExposureMode.Manual)
+                        Field(so, "settings.manualExposureEv"); // UC-T08-07: the manual selection now has a working saved EV control.
+                    Field(so, "settings.nightFloorLux");
+                });
 
             // __UC_LIGHTING_SECTIONS_TAIL__
             Section("Irradiance", "Irradiance Grid", () =>
             {
+                Field(so, "settings.enableIrradianceGI"); // UC-T08-12: the saved opt-in must be authorable alongside its budget.
                 Field(so, "settings.probeSpacing");
                 Field(so, "settings.probesPerFrame");
                 Field(so, "settings.bounceStrength");
+                Field(so, "settings.multiBounce");
                 if (targets.Length == 1) DrawIrradianceReadout((UCLightingSystemManager)target);
             });
 
@@ -112,7 +133,7 @@ namespace UniverseCreator.Editor.Inspectors
                 if (targets.Length == 1) DrawScreenSpaceReadout((UCLightingSystemManager)target);
             });
 
-            Section("Night", "Night", () => Field(so, "settings.nightFloorLux"));
+            // UC midday repair: Night Floor Lux is authored once under Exposure and Tonemapping above.
 
             Section("TierAndPerformance", "Tier and Performance", () =>
             {
@@ -136,6 +157,23 @@ namespace UniverseCreator.Editor.Inspectors
             Section("DebugViews", "Debug Views", () => Field(so, "debugView"));
 
             serializedObject.ApplyModifiedProperties();
+        }
+
+        private static void DrawGraphAuthoring(UCLightingSystemManager lighting)
+        {
+            var world = lighting.GetComponentInParent<UniverseCreatorObject>(true);
+            if (world == null)
+            {
+                EditorGUILayout.HelpBox("Place this manager under its UC world to bind lighting authoring.", MessageType.Info);
+                return;
+            }
+            var bindings = world.GetComponent<UCWorldGraphBindings>();
+            if (bindings == null)
+            {
+                EditorGUILayout.HelpBox("Add the world's shared graph binding to author lighting, climate and weather.", MessageType.Info);
+                if (GUILayout.Button("Add lighting graph binding")) bindings = Undo.AddComponent<UCWorldGraphBindings>(world.gameObject);
+            }
+            if (bindings != null) UCWorldGraphBindingsInspector.DrawLighting(bindings);
         }
 
         // A live section with the amber accent, its open state remembered under the
@@ -311,6 +349,10 @@ namespace UniverseCreator.Editor.Inspectors
                 l.EstimatedProbeCount.ToString("N0"));
             UCGroupedInspector.Readout("Irradiance memory",
                 (l.EstimatedIrradianceBytes / (1024f * 1024f)).ToString("0.0") + " MB GPU");
+            UCGroupedInspector.Readout("Pending / hard probe limit", l.PendingIrradianceProbes + " / " + l.IrradianceProbeLimit);
+            EditorGUILayout.HelpBox(!l.SupportsIrradianceVolumes ? "This graphics device lacks the required volume/half-float formats: cached sky ambient is used." : l.EstimatedProbeCount > l.IrradianceProbeLimit ?
+                "Grid exceeds the tier's hard limit: cached sky ambient is used. Increase probe spacing or reduce world extent." :
+                "Probe refills are paced at 1800/s and capped per frame. Changed whole-volume uploads run at most 4/s; their cost is indivisible and needs device measurement.", MessageType.Info);
         }
 
         /// <summary>The shadow envelope the resolved tier sets. Read-only because the
@@ -323,6 +365,7 @@ namespace UniverseCreator.Editor.Inspectors
             UCGroupedInspector.Readout("Atlas resolution",
                 t.shadowAtlasResolution.ToString() + " px");
             UCGroupedInspector.Readout("Soft shadows", t.softShadows.ToString());
+            EditorGUILayout.HelpBox("These are requested tier limits. Actual cascades, distance, atlas and soft-shadow support belong to the shared URP pipeline asset; UC does not change that asset per world.", MessageType.Info);
         }
 
         /// <summary>Which screen-space passes the resolved tier runs. The dials above set
@@ -427,7 +470,12 @@ namespace UniverseCreator.Editor.Inspectors
     [CanEditMultipleObjects]
     public class UCVegetationSystemManagerInspector : UnityEditor.Editor
     {
-        private static readonly UCFieldGroup[] Groups =
+        private readonly UCVegetationManualAuthoring.State manualAuthoring = new UCVegetationManualAuthoring.State(); // UC-T06-18: transient form state belongs to this inspector.
+        // internal, not private: UCSelfTest reads this table to assert that every
+        // author-facing field on the component is accounted for by some group. The
+        // census has to read the REAL table the inspector draws from - a copy in the
+        // test would pass while the inspector swept a field into Unlisted.
+        internal static readonly UCFieldGroup[] Groups =
         {
             new UCFieldGroup("Global", true,
                 "Seed and the one dial that thins a whole world for a weaker device.",
@@ -436,62 +484,76 @@ namespace UniverseCreator.Editor.Inspectors
             new UCFieldGroup("Ecology", true,
                 "Turns species envelopes on. Off keeps the shipped density-and-slope rules.",
                 "useEcology", "suitabilityThreshold", "suitabilitySharpness",
-                "allowMixedStands", "maxSpeciesPerSite"),
+                "allowMixedStands", "maxSpeciesPerSite", "ecologyTickSeconds"),
 
             new UCFieldGroup("Grass and Detail", true, "",
                 "grassPerSquareMetre", "detailResolution",
                 "detailResolutionPerPatch", "detailUsesWorldWind", "detailMemoryCeilingMB"),
 
-            new UCFieldGroup("Trees", true, "",
+            new UCFieldGroup("Trees", true,
+                "Density, spacing, and the age spread that keeps a stand from reading as one "
+                + "planting.",
                 "treesPerHectare",
-                "billboardFadeLengthMetres", "treeSpacingMetres"),
+                "billboardFadeLengthMetres", "treeSpacingMetres",
+                "ageSizeVariation", "seedlingSizeFraction"),
 
             new UCFieldGroup("Placement Rules", true,
                 "Altitudes are metres above sea level, not world Y.",
                 "maxSlopeDegrees", "minAltitudeMetres", "maxAltitudeMetres",
-                "clearanceMetres", "avoidWater", "avoidCutRegions"),
+                "clearanceMetres", "avoidWater", "avoidCutRegions", "assertBareGround"),
 
             new UCFieldGroup("Environment Sampling", true,
                 "How the site's soil, wetness and shore distance are measured.",
                 "waterSearchRadiusMetres", "soilDepthMaxMetres",
                 "soilAngleOfReposeDegrees", "fertilityFromCurvature",
-                "wetnessCatchmentRadiusMetres", "saltSprayDecayMetres"),
+                "saltSprayDecayMetres"),
 
             new UCFieldGroup("Competition and Canopy", true,
-                "Taller species shade shorter ones, and a stand thins itself.",
-                "enableCanopyCompetition", "canopyLayerPasses", "understoryLightFloor",
-                "enableSelfThinning", "enableCrownSpacing"),
+                "Taller species shade and exclude shorter layers through the captured canopy grid.",
+                "enableCanopyCompetition", "understoryLightFloor"),
 
             new UCFieldGroup("Dispersal and Clustering", true,
-                "What makes a stand read as grown rather than sprinkled.",
-                "enableDispersalClustering", "dispersalSeedsPerHectare", "clusterContrast"),
+                "What makes a stand read as grown rather than sprinkled, and what stops the same "
+                + "plant repeating next to itself.",
+                "enableDispersalClustering", "clusterContrast",
+                "antiRepeatRadiusM", "antiRepeatStrength"),
 
             new UCFieldGroup("Disturbance", true,
                 "Fire, grazing, snow and avalanche histories.",
                 "enableFire", "fireReturnBaseYears", "enableBrowse", "browsePressureBase",
                 "enableSnowLoad", "snowLoadAtTreelineKgPerM2", "enableAvalanche",
-                "avalancheMinSlopeDegrees", "enableKrummholz"),
+                "enableKrummholz"),
 
             new UCFieldGroup("Season", true,
                 "Follows the weather manager's year unless you pin a day.",
-                "enableSeasonalPhenology", "seasonFollowsWeather", "manualDayOfYear"),
+                "enableSeasonalPhenology", "seasonFollowsWeather", "manualDayOfYear",
+                "seasonRefreshDays"),
+
+            // These four carry a [Header] of their own in ShaderGlobals.cs, which a grouped
+            // inspector does not draw - so without this group they were authored under an
+            // amber "Unlisted" heading instead of the one their own source gives them.
+            new UCFieldGroup("Season Shader Globals", true,
+                "The one reference plant whose leaf-out and turn the world's materials follow. "
+                + "Defaults are the temperate deciduous broadleaf figures.",
+                "publishSeasonGlobals", "referenceBudburstGdd", "referenceGddBaseC",
+                "referenceSenescenceDayLengthH"),
 
             new UCFieldGroup("Biome and Masking", true, "",
                 "useGraphMasks", "maskThreshold", "biomeBlendMetres"),
 
-            new UCFieldGroup("Build", true, "",
-                "rebuildWithChunks", "maxConcurrentCells"),
-
+            // The preset dial sits in the group whose numbers it writes, so pressing
+            // Apply visibly moves the fields directly underneath it rather than
+            // changing values the author has to go hunting for.
             new UCFieldGroup("Budget", true,
-                "The ceilings that keep a large world inside a frame budget.",
+                "The ceilings that keep a large world inside a frame budget. Pick a device "
+                + "tier and press Apply below to write the whole set at once; every field "
+                + "stays editable afterwards.",
+                "qualityPreset",
                 "maxInstancesPerCell", "shadowCasterDistanceMetres",
                 "candidatesPerSquareMetre"),
 
             new UCFieldGroup("Hierarchy", true, "",
-                "parentUnderVegetationSystem"),
-
-            new UCFieldGroup("Debug", true, "",
-                "debugDrawSuitability", "debugSpeciesIndex", "debugShowLimitingFactor")
+                "parentUnderVegetationSystem")
         };
 
         // A cached editor over the world object. The "Prototype library" panel
@@ -503,6 +565,7 @@ namespace UniverseCreator.Editor.Inspectors
         // and destroyed in OnDisable so it never outlives this inspector.
         private UnityEditor.Editor hostedWorldEditor;
         private UniverseCreatorObject hostedWorld;
+        private const string PrototypeLibraryPref = "UniverseCreator.Inspector.Vegetation.PrototypeLibrary";
 
         private void OnDisable()
         {
@@ -514,23 +577,42 @@ namespace UniverseCreator.Editor.Inspectors
             }
         }
 
+        /// <summary>Shows graph assignment for an unconfigured owning world; otherwise exposes the saved vegetation controls.</summary>
         public override void OnInspectorGUI()
         {
+            if (UCInspectorUI.DrawMissingTerrainGraph(targets)) return; // UC repair 31: preserve standalone and assigned-empty authoring.
             UCGroupedInspector.Draw(
                 serializedObject, "Vegetation",
                 "Vegetation System", "d_Terrain Icon", UCInspectorUI.HeaderGreen,
                 "resolve path live",
-                "Every field here is read. The resolve path validates them and hands " +
-                "them to the ecology layer as one snapshot, alongside the latitude, " +
+                "Placement settings are captured for the ecology/scatter consumers, alongside the latitude, " +
                 "sea level and climate it reads from the lighting, water and weather " +
                 "systems rather than duplicating. The scatter pass reads that snapshot " +
                 "to place trees, shrubs and objects; the Diagnostics panel below reports " +
                 "what the last build placed and where the ecology model planted it.",
                 Groups);
 
-            if (targets.Length != 1) return;
+            if (targets.Length != 1)
+            {
+                EditorGUILayout.HelpBox("Select one Vegetation System to edit its world's Prototype library.", MessageType.Info);
+                return;
+            }
 
             UCVegetationSystemManager veg = (UCVegetationSystemManager)target;
+            // UC-T06-15: existing bindings own placement; manager fields remain the captured shared ecology/budget settings.
+            UCGroupedInspector.Panel("Vegetation Graph", () => DrawGraphAuthoring(veg));
+
+            // Task 39: show the entry named in both world guides and only draw the hosted editor while expanded.
+            bool libraryOpen = EditorPrefs.GetBool(PrototypeLibraryPref, true);
+            bool libraryExpanded = UCInspectorUI.Section(libraryOpen, "Prototype library", UCInspectorUI.HeaderGreen);
+            if (libraryExpanded != libraryOpen) EditorPrefs.SetBool(PrototypeLibraryPref, libraryExpanded);
+            if (libraryExpanded) UCGroupedInspector.Panel("Prototype library", () => DrawHostedLibrary(veg));
+
+            // DEF-5. The Apply the Budget group's `qualityPreset` tooltip promises. It is a
+            // panel rather than a field because a field cannot carry a button, and the dial
+            // without the button was the defect: the tooltip said "choose one and press
+            // Apply" and there was nothing to press.
+            UCGroupedInspector.Panel("Device Budget", () => DrawQualityPreset(veg));
 
             // Every panel below is a readout over the rest of the world - the world
             // object, the weather manager, the prototype library, the registry - and
@@ -539,12 +621,7 @@ namespace UniverseCreator.Editor.Inspectors
             // diagnostic and not the whole inspector; see UCGroupedInspector.Panel.
             UCGroupedInspector.Panel("Resolved", () => DrawResolvedReadout(veg));
 
-            // Where prototypes are authored (V-53). The four prototype lists, their
-            // scatter budgets and the foliage render settings now draw HERE, hosted
-            // from the world inspector's own editor so there is still exactly one copy
-            // of that code and its slider/focus-out helpers - this panel renders it,
-            // the world object stores it.
-            UCGroupedInspector.Panel("Prototype library", () => DrawHostedLibrary(veg));
+            UCGroupedInspector.Panel("Manual placement and exclusions", () => UCVegetationManualAuthoring.Draw(veg, manualAuthoring)); // UC-T06-18: Undo-backed intent shares the existing application owner.
 
             // Pre-build validation (V-51). Drawn after the resolved readout, because
             // a warning reads better once the author has seen what their dials
@@ -574,6 +651,128 @@ namespace UniverseCreator.Editor.Inspectors
         /// is the useful one: it is where an author finds out that their stem count
         /// and their spacing were asking for different forests.
         /// </summary>
+        /// <summary>
+        /// DEF-5. The Apply the Budget group's `qualityPreset` tooltip promises, plus a readout of
+        /// exactly what pressing it will write.
+        ///
+        /// WHY THIS PANEL IS THE WHOLE FIX. `DialsFor`, `ApplyQualityPreset`, `PresetDialChecksum`,
+        /// `PresetModified` and `MatchesPreset` were ALL already written, in this class's Resolve
+        /// partial, and a search for callers across the package found NONE of them called from
+        /// anywhere. A complete device-budget mechanism existed with nothing to invoke it, behind a
+        /// field whose own tooltip told the author to "choose one and press Apply". Moving the dial
+        /// did nothing, because nothing read it - which is the author's report. What was missing was
+        /// never the arithmetic. It was this button.
+        ///
+        /// The call order inside it is the load-bearing part, and is the order
+        /// <c>UCWeatherSystemManagerInspector</c> already uses for its own preset: flush pending
+        /// edits FIRST so an edit made in this same GUI pass is not discarded by the preset write,
+        /// record undo, write through the component's own method, then <c>Update()</c> so the
+        /// grouped fields above redraw with the values that were just written.
+        ///
+        /// Undo records the WORLD as well as this component. <c>ApplyQualityPreset</c> also writes
+        /// the prototype library's shrub, collider, object and instancing budgets and the world's
+        /// billboard distances; the library is a [Serializable] class that lives ON
+        /// <c>UniverseCreatorObject</c> rather than as its own asset, so leaving the world out of
+        /// the undo group would let one Ctrl+Z restore half of what Apply changed and leave the
+        /// other half written.
+        /// </summary>
+        private void DrawQualityPreset(UCVegetationSystemManager veg)
+        {
+            EditorGUILayout.HelpBox(
+                "Writes every cost dial for one device class in a single action: this " +
+                "component's detail resolution, billboard fade, density scale, shadow distance " +
+                "and detail memory ceiling, plus the world's shrub, collider, object and " +
+                "instancing budgets. Then it stops interfering - each one stays an ordinary " +
+                "editable field, and this panel reports (modified) as soon as you move one. " +
+                "The mid-range tier is the floor this package is built to hold, not a " +
+                "degraded mode.",
+                MessageType.None);
+
+            // Read from the same DialsFor the button writes through, so this preview cannot
+            // drift from the numbers actually installed.
+            UCVegetationSystemManager.QualityDials d =
+                UCVegetationSystemManager.DialsFor(veg.qualityPreset);
+
+            UCGroupedInspector.Readout("Chosen (in Budget, above)", veg.qualityPreset.ToString());
+            UCGroupedInspector.Readout("  detail resolution", d.detailResolution.ToString());
+            UCGroupedInspector.Readout("  density scale", d.densityScale.ToString("0.00"));
+            UCGroupedInspector.Readout("  shadow distance", d.shadowDistanceM.ToString("0") + " m");
+            UCGroupedInspector.Readout("  billboard fade", d.billboardFadeM.ToString("0") + " m");
+            UCGroupedInspector.Readout("  detail memory ceiling",
+                                       d.detailMemoryCeilingMB.ToString("0") + " MB");
+            UCGroupedInspector.Readout("  library budgets",
+                d.maxShrubsPerChunk + " shrubs, " + d.shrubColliderBudget + " colliders, " +
+                d.maxObjectsPerChunk + " objects, instanced past " + d.gpuInstancingThreshold);
+
+            UCGroupedInspector.Readout("Applied", DescribePresetState(veg));
+
+            EditorGUILayout.Space(3);
+
+            UniverseCreatorObject world = veg.World;
+
+            if (GUILayout.Button("Apply " + veg.qualityPreset + " budget", GUILayout.Height(22)))
+            {
+                serializedObject.ApplyModifiedProperties();
+
+                if (world != null)
+                {
+                    Undo.RecordObjects(new Object[] { veg, world },
+                                       "Apply vegetation quality preset");
+                }
+                else
+                {
+                    Undo.RecordObject(veg, "Apply vegetation quality preset");
+                }
+
+                veg.ApplyQualityPreset(veg.qualityPreset);
+
+                EditorUtility.SetDirty(veg);
+                if (world != null) EditorUtility.SetDirty(world);
+
+                serializedObject.Update();
+            }
+
+            if (world == null)
+            {
+                EditorGUILayout.LabelField(
+                    "No UniverseCreatorObject above this component, so Apply will write this " +
+                    "component's dials only - the library budgets have no library to land on.",
+                    EditorStyles.miniLabel);
+            }
+        }
+
+        private static readonly VegetationQuality[] PresetTiers =
+        {
+            VegetationQuality.MidRangeMobile,
+            VegetationQuality.FlagshipMobile,
+            VegetationQuality.Desktop
+        };
+
+        /// <summary>
+        /// What the "Applied" line says. A world authored before presets existed has never applied
+        /// one, yet its dials may sit exactly on a tier; `MatchesPreset` exists for that case, so
+        /// the readout reports the honest answer rather than a bare "never".
+        /// </summary>
+        private static string DescribePresetState(UCVegetationSystemManager veg)
+        {
+            if (veg.hasAppliedPreset)
+            {
+                return veg.PresetModified
+                    ? veg.qualityPreset + "   (modified)"
+                    : veg.qualityPreset.ToString();
+            }
+
+            for (int i = 0; i < PresetTiers.Length; i++)
+            {
+                if (veg.MatchesPreset(PresetTiers[i]))
+                {
+                    return "never applied, but the dials already match " + PresetTiers[i];
+                }
+            }
+
+            return "never applied - these are hand-authored values";
+        }
+
         private static void DrawResolvedReadout(UCVegetationSystemManager v)
         {
             EditorGUILayout.Space(4);
@@ -703,6 +902,10 @@ namespace UniverseCreator.Editor.Inspectors
                 EditorGUILayout.LabelField(
                     "Authored here; stored on the world object.", EditorStyles.miniLabel);
 
+                // Task 39.3: open the same world-owned prototype data beside the graph.
+                if (GUILayout.Button("Plant Browser", GUILayout.Width(96)))
+                    Windows.VegetationPlantBrowser.Open(world);
+
                 if (GUILayout.Button("Select World", GUILayout.Width(96)))
                 {
                     Selection.activeGameObject = world.gameObject;
@@ -724,6 +927,7 @@ namespace UniverseCreator.Editor.Inspectors
         private static void DrawGenerateVegetation(UCVegetationSystemManager v)
         {
             UniverseCreatorObject world = v.World;
+            if (world != null && world.TryGetComponent<UCWorldGraphBindings>(out var graphBindings) && graphBindings.VegetationGraph != null) return; // UC-T06-15: the bound graph's explicit Run is the single placement trigger.
 
             EditorGUILayout.Space(4);
             EditorGUILayout.LabelField("Generate Vegetation", EditorStyles.boldLabel);
@@ -765,6 +969,19 @@ namespace UniverseCreator.Editor.Inspectors
                     }
                 }
             }
+        }
+
+        private static void DrawGraphAuthoring(UCVegetationSystemManager vegetation)
+        {
+            var world = vegetation.World;
+            if (world == null) { EditorGUILayout.HelpBox("Place this manager under its UC world to bind vegetation authoring.", MessageType.Info); return; }
+            var bindings = world.GetComponent<UCWorldGraphBindings>();
+            if (bindings == null)
+            {
+                EditorGUILayout.HelpBox("Bind a Vegetation Graph to make its placement rules the authority; current legacy settings remain saved.", MessageType.Info);
+                if (GUILayout.Button("Add vegetation graph binding")) bindings = Undo.AddComponent<UCWorldGraphBindings>(world.gameObject);
+            }
+            if (bindings != null) UCWorldGraphBindingsInspector.DrawVegetation(bindings);
         }
 
         /// <summary>

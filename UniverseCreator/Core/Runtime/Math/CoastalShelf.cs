@@ -50,6 +50,42 @@ namespace UniverseCreator.Nodes
         private const float CharacterScaleMetres = 350f;
 
         /// <summary>
+        /// DEF-13. The FLOOR under the wet beach's clearance above sea level - the least this
+        /// pass will ever leave, whatever the author's own freeboard dial says.
+        ///
+        /// The clearance itself is NOT this number: it is the `freeboard` argument, which the
+        /// Height Output derives from its `seaFreeboardMetres` dial (20 m by default) and hands
+        /// identically to <see cref="SeaLevelFloor"/> and <see cref="ContinentalRise"/>. One
+        /// dial, one definition of "how far dry ground stands above the waterline", three passes
+        /// that agree on it. This constant only stops that dial being turned to ZERO, because
+        /// zero is the setting that reintroduces the bug below.
+        ///
+        /// THIS CONSTANT IS A STABILITY FIX, NOT A LOOK. Grading land to exactly `sea` left the
+        /// water surface and the beach on the same plane with zero freeboard, across a band
+        /// hundreds of metres wide. Anything that then moved either by a hair - the 16-bit
+        /// heightmap quantisation (one step is ~9 mm on a 600 m world), a later pass touching
+        /// height near the shore, or the smallest nudge of the sea-level dial - put water above
+        /// ground across the WHOLE ring at once. The sea did not creep inland, it jumped, and
+        /// whatever stood above the band was left as an island. That was the author's "the ocean
+        /// water surpass the sea level and creating island".
+        ///
+        /// 1e-4 is about 6 cm on a 600 m world: invisible to the eye, and six or seven heightmap
+        /// steps clear of the waterline, so the shore is a LINE where water meets rising ground
+        /// rather than two coincident planes. As a floor it is deliberately tiny - it is the
+        /// quantisation guard, not the look; the look is the author's metres dial.
+        /// </summary>
+        private const float BeachFreeboardNorm = 1e-4f;
+
+        /// <summary>
+        /// DEF-13. How much of the rim's rise continues across the OUTER half of the coastal
+        /// plain, as a fraction of that rise. The plain used to saturate and then hold dead
+        /// flat, which was the second of the two flat rings the author was seeing. A small
+        /// continuing grade means the coast reads beach -> gently climbing plain -> ascent with
+        /// no plane anywhere in it.
+        /// </summary>
+        private const float RimContinuedGrade = 0.35f;
+
+        /// <summary>
         /// Grades the land side of the coast in place. <paramref name="wd"/> is a
         /// whole-world drainage solve of the same height branch (the one SeaLevelFloor
         /// already built); when it is null the pass is skipped and the height is left
@@ -62,16 +98,18 @@ namespace UniverseCreator.Nodes
         /// beyond the beach and is never touched.
         /// </param>
         /// <param name="beachFlat">
-        /// Width in METRES of the near-shore intertidal beach that sits at the waterline
-        /// before the ramp begins to rise. This is the only stretch pulled to exactly sea
-        /// (a wet beach genuinely meets the water); the dry ramp beyond it rises above sea.
+        /// Width in METRES of the near-shore intertidal beach. It sits just ABOVE the waterline
+        /// by <paramref name="freeboard"/>, never exactly on it - grading land onto the water
+        /// plane is what let the sea flood the whole band inland at once. With `variety` above
+        /// zero this width varies region to region, so one stretch is a wide strand and the
+        /// next narrow.
         /// </param>
         /// <param name="coastalPlain">
-        /// Width in METRES, measured from the outer edge of the wet beach, of the FLAT
-        /// coastal-plain rim: the shore rises onto this rim over the plain's inner half and
-        /// then holds flat across it, so the coast reads as beach -> level plain -> ascent
-        /// rather than one continuous slope. Beyond it the distance feather releases the
-        /// natural interior terrain back to full strength (the inland mountain ascent).
+        /// Width in METRES, measured from the outer edge of the wet beach, of the coastal-plain
+        /// rim: the shore rises onto it over the plain's inner half and then keeps climbing
+        /// GENTLY across the rest (DEF-13 - it used to hold dead flat, which was the second of
+        /// two flat rings). Beyond it the distance feather releases the natural interior terrain
+        /// back to full strength (the inland ascent).
         /// </param>
         /// <param name="coastalRise">
         /// Normalised height the beach ramp rises by across the rest of the band, so the
@@ -87,10 +125,27 @@ namespace UniverseCreator.Nodes
         /// grade region to region (0 = every gentle coast graded identically).
         /// </param>
         /// <param name="strength">0..1 blend of the grade, 1 = full.</param>
+        /// <param name="freeboard">
+        /// DEF-13. Normalised clearance the wet beach keeps ABOVE the waterline - the SAME
+        /// value <see cref="SeaLevelFloor"/> floors dry-land dips to and
+        /// <see cref="ContinentalRise"/> guarantees, so all three passes agree on how far dry
+        /// ground stands above water instead of each inventing its own number. The Height
+        /// Output derives it from `seaFreeboardMetres / heightScale`, which is why a metres
+        /// dial means the same clearance whatever the world's vertical scale is.
+        ///
+        /// It is floored at <see cref="BeachFreeboardNorm"/>: a buyer who turns the dial to
+        /// zero still gets the quantisation guard, because zero clearance across a band
+        /// hundreds of metres wide is what let the sea flood the whole ring at once and leave
+        /// islands. The dial controls the LOOK; it cannot switch off the stability fix.
+        /// </param>
+        /// <param name="lakeMask">Optional accepted-lake coverage, 0..1 on the drainage grid; interiors are preserved and edges feather the grade.</param>
+        /// <param name="shoreBlendMetres">Nonnegative inland distance over which shore freeboard reaches full strength; zero retains legacy clearance.</param>
+        /// <param name="shoreDeadzoneMetres">Nonnegative distance from ocean within which authored ground is released from freeboard.</param>
         public static void Apply(WorldDrainage wd, Matrix src, float seaLevel,
                                  float coastalRange, float beachFlat, float coastalPlain,
                                  float coastalRise, float cliffThreshold, float variety,
-                                 float strength, StopToken stop)
+                                 float strength, float freeboard, StopToken stop, float[] lakeMask = null,
+                                 float shoreBlendMetres = 0, float shoreDeadzoneMetres = 0)
         {
             if (wd == null || src == null || src.arr == null || strength <= 1e-5f) return;
             if (wd.height == null || wd.height.arr == null) return;
@@ -105,6 +160,13 @@ namespace UniverseCreator.Nodes
             float rise  = Mathf.Max(0f, coastalRise);             // normalised
             float cliff = Mathf.Max(1e-4f, cliffThreshold);       // normalised
             float vary  = Mathf.Clamp01(variety);
+
+            // DEF-13: the author's own clearance dial, floored by the quantisation guard.
+            // See the `freeboard` param doc - this is the SAME clearance SeaLevelFloor and
+            // ContinentalRise use, so the three passes no longer disagree about where the
+            // shore sits. A target above 1 cannot misbehave: the pass is lower-only, so an
+            // unreachable target simply means no grading.
+            float free  = Mathf.Max(BeachFreeboardNorm, Mathf.Max(0f, freeboard));
 
             int resX = wd.resX, resZ = wd.resZ;
             int count = resX * resZ;
@@ -127,6 +189,7 @@ namespace UniverseCreator.Nodes
 
             // 3) Read the coarse coastline distance onto this chunk's fine lattice.
             float[] chunkDist = wd.ReadAtChunk(dist, src, WorldRead.Bilinear);
+            float[] chunkLake = lakeMask == null ? null : wd.ReadAtChunk(lakeMask, src, WorldRead.Bilinear);
             if (stop != null && stop.StopRequested) return;
 
             // 4) Grade the land side toward the beach ramp, gated by slope (cliff) and by
@@ -135,8 +198,8 @@ namespace UniverseCreator.Nodes
             float baseX = src.worldPos.x;
             float baseZ = src.worldPos.z;
             Vector2 spix = src.PixelSize;
-            // The shore rises onto the flat plain rim over the plain's inner half, then holds.
-            float riseSpan = Mathf.Max(1e-3f, plain * 0.5f);
+            // DEF-13: the rise span is now computed per cell, because the beach width it is
+            // measured from varies region to region. See inside the loop.
 
             int n = src.arr.Length;
             for (int i = 0; i < n && i < chunkDist.Length; i++)
@@ -145,23 +208,70 @@ namespace UniverseCreator.Nodes
 
                 float h = src.arr[i];
                 if (h <= sea) continue;                 // water / basin: depth preserved
+                if (chunkLake != null && chunkLake[i] >= 0.999f) continue; // UC-T08-15: above-sea lakes are water too.
 
                 float d = chunkDist[i];
                 if (d >= range) continue;               // beyond the coastal band
 
+                // Regional character for this cell: one low-frequency, smooth, seamless value
+                // (350 m cells, bilinear). DEF-13 reads it BEFORE the profile, because it now
+                // shapes the target as well as the blend - see below.
+                float chRaw = CharacterAt(baseX + (i % outX) * spix.x,
+                                          baseZ + (i / outX) * spix.y);
+
+                // DEF-13: THE VARIATION IS IN THE TARGET, NOT ONLY IN THE WEIGHT.
+                // It used to modulate the blend weight alone, so `variety` changed how far the
+                // ground moved toward the profile but could not stop the profile being a plane -
+                // an author turning that dial watched the flatness soften in amplitude and never
+                // break up. Varying the beach WIDTH and the rim HEIGHT region to region is what
+                // makes one stretch of coast a wide shallow strand and the next a narrow one.
+                // At variety 0 both collapse to the authored values exactly, so the dial still
+                // means "no regional variation".
+                float flatHere = flat * Mathf.Lerp(1f, 0.35f + 1.30f * chRaw, vary);
+                float riseHere = rise * Mathf.Lerp(1f, 0.60f + 0.80f * chRaw, vary);
+
+                float riseSpanHere = Mathf.Max(1e-3f, plain * 0.5f);
+
                 // Piecewise beach profile (asymptotic coastal shelf, adapted lower-only +
-                // variety-gated): a flat wet beach AT the waterline for the near-shore `flat`
-                // metres, a quick smoothstep rise onto a FLAT coastal-plain rim over the inner
-                // half of `plain`, then the rim is HELD flat. Inland of the rim the distance
-                // feather (below) releases the natural interior terrain back to full strength,
-                // which reads as the gentle mountain ascent - no explicit third slope needed.
+                // variety-gated): a wet beach just ABOVE the waterline for the near-shore
+                // `flatHere` metres, a smoothstep rise onto the coastal plain over the inner
+                // half of `plain`, then a gentle continuing climb across the rest of it.
+                // Inland of the band the distance feather releases the natural interior terrain
+                // back to full strength, which reads as the mountain ascent.
                 float rampH;
-                if (d <= flat) rampH = sea;             // wet intertidal beach, meets the water
+                if (d <= flatHere)
+                {
+                    rampH = sea + free * SeaLevelFloor.ShoreRelease(d, shoreBlendMetres, shoreDeadzoneMetres);
+                }
                 else
                 {
-                    float tr = Mathf.Clamp01((d - flat) / riseSpan);
-                    rampH = sea + rise * (tr * tr * (3f - 2f * tr));    // smoothstep, saturates
+                    float tr = Mathf.Clamp01((d - flatHere) / riseSpanHere);
+                    rampH = sea + free * SeaLevelFloor.ShoreRelease(d, shoreBlendMetres, shoreDeadzoneMetres)
+                          + riseHere * (tr * tr * (3f - 2f * tr));   // smoothstep
+
+                    // DEF-13: no held plane. This is the big one, and the author's own graph is
+                    // what showed its size: with `beachFlat: 10`, `coastalPlainMetres: 40` and
+                    // `coastalRange: 500`, the smoothstep saturated by ~30 m and `rampH` then
+                    // stayed at exactly `sea + rise` for the REMAINING 470 metres. Every cell
+                    // within half a kilometre of the shore that sat below that plateau plus the
+                    // cliff gate was dragged onto one height. That is the wide flat ring around
+                    // the coast - not the 10 m beach, which was never the problem.
+                    //
+                    // So the climb continues across the whole rest of the band and hands over to
+                    // the natural interior at `range`, instead of plateauing at the end of the
+                    // plain. The MAGNITUDE here is a look decision the author should judge; the
+                    // structural point is that there is no constant stretch left anywhere.
+                    float outerSpan = Mathf.Max(1e-3f, range - flatHere - riseSpanHere);
+                    if (d > flatHere + riseSpanHere)
+                    {
+                        float tp = Mathf.Clamp01((d - flatHere - riseSpanHere) / outerSpan);
+                        rampH += riseHere * RimContinuedGrade * (tp * tp * (3f - 2f * tp));
+                    }
                 }
+
+                // LOWER-ONLY, and this is what makes DEF-13 safe by construction: a HIGHER ramp
+                // can only mean LESS grading. The pass can never lift ground, so raising the
+                // target cannot introduce new terrain, only leave more of the natural surface.
                 if (rampH >= h) continue;               // terrain already at/under the ramp
 
                 // Distance feather: full grade at the shore, fading to zero at the band edge.
@@ -174,17 +284,42 @@ namespace UniverseCreator.Nodes
                 float cg = Mathf.Clamp01(excess / cliff);
                 cg = 1f - cg * cg * (3f - 2f * cg);
 
-                // Regional character: keep some gentle coasts near-full (wide beach), soften
-                // the grade on others so they read as coastal plain / low hills instead.
-                float ch = Mathf.Lerp(1f, CharacterAt(baseX + (i % outX) * spix.x,
-                                                      baseZ + (i / outX) * spix.y), vary);
+                // Regional character as a weight too: keep some gentle coasts near-full (wide
+                // beach), soften the grade on others so they read as coastal plain / low hills.
+                float ch = Mathf.Lerp(1f, chRaw, vary);
 
                 float w = df * cg * ch * amt;
+                if (chunkLake != null) w *= 1 - Mathf.Clamp01(chunkLake[i]);
                 if (w <= 0f) continue;
 
                 float target = rampH < h ? rampH : h;   // lower-only
                 src.arr[i] = h + (target - h) * w;
             }
+        }
+
+        /// <summary>
+        /// DEF-13 item 4. Resolves a coastal band width authored in METRES against the world's
+        /// own span, as <c>Min(authored, fraction x span)</c>.
+        ///
+        /// SHRINK-ONLY BY CONSTRUCTION, and that is the whole reason it is safe to have on by
+        /// default. On a large world the authored metres win and a tuned graph is untouched; on a
+        /// small world the fraction wins and the band stops being wider than the landmass it is
+        /// supposed to fringe. It can never widen a band the author did not ask for, so it cannot
+        /// make an existing world worse - only less flattened.
+        /// </summary>
+        /// <param name="authoredMetres">The author's absolute width in metres.</param>
+        /// <param name="fraction">Share of the world span this band may occupy.</param>
+        /// <param name="worldSpanM">The SHORTER of the world's two horizontal extents, in metres.</param>
+        /// <param name="minFraction">Lower clamp on <paramref name="fraction"/>.</param>
+        /// <param name="maxFraction">Upper clamp on <paramref name="fraction"/>.</param>
+        internal static float ResolveBandMetres(float authoredMetres, float fraction,
+                                               float worldSpanM,
+                                               float minFraction, float maxFraction)
+        {
+            float authored = Mathf.Max(0f, authoredMetres);
+            float span     = Mathf.Max(1f, worldSpanM);
+            float f        = Mathf.Clamp(fraction, minFraction, maxFraction);
+            return Mathf.Min(authored, f * span);
         }
 
         /// <summary>

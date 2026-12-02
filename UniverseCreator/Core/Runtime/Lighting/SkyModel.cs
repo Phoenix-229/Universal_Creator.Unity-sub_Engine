@@ -13,10 +13,9 @@ using UnityEngine;
 namespace UniverseCreator.TerrainSystem.Lighting
 {
     /// <summary>
-    /// Sun colour from real physics: a blackbody whose temperature climbs with the
-    /// sun's altitude, thinned per channel by the beam's extinction along the air
-    /// mass to the sun. One mechanism gives both the white midday sun and the red
-    /// sunset; there is no separate sunset gradient.
+    /// Sun colour from the retained daylight white point, filtered per channel by
+    /// atmospheric extinction. Air path, rather than a changing source temperature,
+    /// gives the warmer low sun; brightness remains owned by photometry and exposure.
     /// </summary>
     public static class SkyModel
     {
@@ -67,23 +66,24 @@ namespace UniverseCreator.TerrainSystem.Lighting
         }
 
         /// <summary>
-        /// Linear-RGB sun colour. The blackbody temperature rises with altitude
-        /// (ember at the horizon, near-white overhead); the beam extinction then
-        /// dims each channel by exp(-k * airMass * turbidity), taking more blue
-        /// than red, which is the reddening at low sun. Air mass is the clock's,
-        /// not recomputed here.
+        /// Linear-RGB transmitted daylight spectrum; atmospheric extinction warms
+        /// and attenuates a low sun without independently warming its source twice.
         /// </summary>
+        /// <param name="elevationDeg">Sun altitude in degrees, retained for API compatibility; the supplied air mass owns its colour effect.</param>
+        /// <param name="airMass">Nonnegative relative atmospheric path from the captured clock.</param>
+        /// <param name="turbidity">Nonnegative atmospheric extinction multiplier.</param>
+        /// <returns>Linear transmitted RGB, before independent illuminance metering; does not alter material albedo.</returns>
         public static Color SunColorLinear(float elevationDeg, float airMass, float turbidity)
         {
-            float warm01 = Mathf.Clamp01(
-                (elevationDeg - LightingConstants.SunColorElevationFloorDeg)
-                / LightingConstants.SunColorElevationSpanDeg);
-            float kelvin = Mathf.Lerp(LightingConstants.TwilightSunKelvin,
-                                      LightingConstants.DaylightSunKelvin, warm01);
-            Color body = Blackbody(kelvin);
+            // UC celestial repair: the daylight white-point approximation stays fixed; atmosphere changes along the path.
+            Color body = Blackbody(LightingConstants.DaylightSunKelvin);
 
-            Vector3 t = AtmosphericTransmittance(airMass, turbidity);
-            return new Color(body.r * t.x, body.g * t.y, body.b * t.z, 1f);
+            // Realistic sunrise/sunset: use the stronger visible-sun extinction so a low sun turns orange/red.
+            float m = Mathf.Max(0f, airMass) * Mathf.Max(0f, turbidity);
+            return new Color(
+                body.r * Mathf.Exp(-LightingConstants.SunVisualExtinctionR * m),
+                body.g * Mathf.Exp(-LightingConstants.SunVisualExtinctionG * m),
+                body.b * Mathf.Exp(-LightingConstants.SunVisualExtinctionB * m), 1f);
         }
 
         /// <summary>
@@ -100,22 +100,32 @@ namespace UniverseCreator.TerrainSystem.Lighting
             if (elevationDeg <= LightingConstants.SunIlluminanceFloorDeg) return 0f;
 
             float sinElev = Mathf.Sin(elevationDeg * Mathf.Deg2Rad);
-            float transmit = AtmosphericTransmittance(airMass, turbidity).y;
-            float clearHoriz = LightingConstants.NoonClearSkyLux * Mathf.Max(0f, sinElev) * transmit;
+            float clearHoriz = SunDirectNormalIlluminanceLux(airMass, turbidity, cloudCover01) * Mathf.Max(0f, sinElev);
 
             // A civil-twilight floor across [floor, 0], so the band just before
             // sunrise carries light even though the sun's projection is negative.
             float twilight01 = Mathf.Clamp01(
                 (elevationDeg - LightingConstants.SunIlluminanceFloorDeg)
                 / -LightingConstants.SunIlluminanceFloorDeg);
-            float key = Mathf.Max(clearHoriz, LightingConstants.CivilTwilightLux * twilight01);
-
-            // Full overcast lands at the overcast anchor's fraction of clear sky,
-            // which is the order-of-magnitude drop a real overcast noon is.
-            float overcastFraction = LightingConstants.OvercastDayLux / LightingConstants.NoonClearSkyLux;
-            float cloudFactor = Mathf.Lerp(1f, overcastFraction, Mathf.Clamp01(cloudCover01));
-            return key * cloudFactor;
+            return Mathf.Max(clearHoriz, LightingConstants.CivilTwilightLux * twilight01 * CloudTransmission01(cloudCover01));
         }
+
+        /// <summary>Incident sunlight on a surface perpendicular to the beam, before a material's incidence cosine.</summary>
+        /// <param name="airMass">Finite nonnegative relative atmospheric path length from the shared clock.</param>
+        /// <param name="turbidity">Finite atmospheric turbidity, at least one.</param>
+        /// <param name="cloudCover01">Combined cloud coverage, clamped to 0..1.</param>
+        /// <returns>Nonnegative lux; excludes the diffuse civil-twilight floor. The caller owns horizon visibility.</returns>
+        internal static float SunDirectNormalIlluminanceLux(float airMass, float turbidity, float cloudCover01)
+        {
+            // UC midday repair: directional shading applies the incidence cosine once; horizontal lux is only the exposure meter input.
+            return LightingConstants.NoonClearSkyLux * AtmosphericTransmittance(airMass, turbidity).y * CloudTransmission01(cloudCover01);
+        }
+
+        /// <summary>Shared clear-to-overcast photometric transmission for solar/lunar beams and twilight.</summary>
+        /// <param name="cloudCover01">Combined cloud coverage, clamped to 0..1.</param>
+        /// <returns>Nonnegative fraction interpolated between the existing clear and overcast illuminance anchors.</returns>
+        internal static float CloudTransmission01(float cloudCover01) => Mathf.Lerp(1f,
+            LightingConstants.OvercastDayLux / LightingConstants.NoonClearSkyLux, Mathf.Clamp01(cloudCover01));
 
         /// <summary>
         /// Linear-RGB sky radiance for a view direction, from the Perez/Preetham
@@ -157,6 +167,10 @@ namespace UniverseCreator.TerrainSystem.Lighting
         /// band. Returns near-zero when the sun is high (the day model owns the sky) or
         /// the view is well above the horizon.
         /// </summary>
+        /// <param name="viewDir">Finite nonzero world-space view direction; +Y is up, normalized internally.</param>
+        /// <param name="sunDir">Finite nonzero world-space direction toward the sun, normalized internally.</param>
+        /// <param name="turbidity">Nonnegative atmospheric extinction multiplier; changes the transmitted warm hue.</param>
+        /// <returns>Nonnegative linear RGB in cd/m² before exposure; astronomical night returns zero.</returns>
         public static Color TwilightRadiance(Vector3 viewDir, Vector3 sunDir, float turbidity)
         {
             Vector3 v = viewDir.normalized;
@@ -187,21 +201,58 @@ namespace UniverseCreator.TerrainSystem.Lighting
             Color warm = SunColorLinear(
                 Mathf.Max(sunElevDeg, LightingConstants.CivilTwilightDeg),
                 LightingConstants.TwilightGrazingAirMass, turbidity);
+            // UC repair 33: this mix needs transmitted hue; the twilight envelope below already owns radiance.
+            float warmPeak = Mathf.Max(warm.r, Mathf.Max(warm.g, warm.b));
+            if (warmPeak > 0f) warm /= warmPeak;
 
             // The far side: the Earth's shadow top rises with the sun's depression;
             // below it the sky is dusky, above it a cool twilight blue, and a pink
             // belt of Venus straddles the top where it still catches reddened light.
             float shadowTopDeg = Mathf.Max(0f, -sunElevDeg);
             float w = LightingConstants.BeltOfVenusWidthDeg;
-            float inShadow = 1f - Mathf.SmoothStep(shadowTopDeg - w, shadowTopDeg, viewElevDeg);
+            // UC repair 33: Mathf.SmoothStep interpolates endpoints with normalized t, unlike HLSL smoothstep.
+            float aboveShadow = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(shadowTopDeg - w, shadowTopDeg, viewElevDeg));
+            float inShadow = 1f - aboveShadow;
             float belt = Mathf.Clamp01(1f - Mathf.Abs(viewElevDeg - shadowTopDeg) / w);
             Color antisolar = Color.Lerp(LightingConstants.TwilightSkyColor,
                                          LightingConstants.EarthShadowColor, inShadow);
-            antisolar = Color.Lerp(antisolar, warm, belt * 0.7f);
+            antisolar = Color.Lerp(antisolar, warm, belt * aboveShadow * 0.7f);
 
             Color hue = Color.Lerp(antisolar, warm, sunward);
             float amp = glow * lowness * LightingConstants.TwilightGlowScale;
             return new Color(hue.r * amp, hue.g * amp, hue.b * amp, 1f);
+        }
+
+        // Task 37: local solar hour angle distinguishes the two horizons. A periodic blend also covers polar midnight.
+        /// <summary>Returns the evening share from a local solar hour angle in degrees, with smooth transitions at noon and midnight.</summary>
+        internal static float SolarAfternoonWeight(float hourAngleDeg)
+        {
+            const float sin15 = 0.258819f;
+            float hourSide = Mathf.Sin(hourAngleDeg * Mathf.Deg2Rad);
+            return Mathf.SmoothStep(0, 1, Mathf.InverseLerp(-sin15, sin15, hourSide));
+        }
+
+        /// <summary>Interpolates the linear RGB artistic horizon colour from gold at 0 to red-orange at 1.</summary>
+        internal static Color SolarHorizonHue(float afternoonWeight) =>
+            Color.Lerp(new Color(1f, 0.46f, 0.11f), new Color(1f, 0.14f, 0.035f), afternoonWeight);
+
+        /// <summary>Blends a unit-luminance spectrum into the sunward low sky while preserving its radiance luminance.</summary>
+        /// <param name="radiance">Linear RGB sky radiance in cd/m² before weather tint and moonlight.</param>
+        /// <param name="viewDir">World-space ray, normalized internally.</param>
+        /// <param name="sunDir">World-space direction toward the sun.</param>
+        /// <param name="spectrum">Nonnegative linear RGB normalized to unit luminance.</param>
+        /// <param name="weight">Horizon warmth from 0 to 1 for the current solar elevation.</param>
+        /// <returns>Sky radiance in cd/m², with the input returned when the warmth or sunward mask is zero.</returns>
+        internal static Color TintSolarHorizon(Color radiance, Vector3 viewDir, Vector3 sunDir, Color spectrum, float weight)
+        {
+            if (weight <= 0) return radiance;
+            Vector3 view = viewDir.normalized;
+            float height = 1f - Mathf.SmoothStep(0, 1, Mathf.InverseLerp(0, 0.5f, view.y));
+            Vector2 viewHorizontal = new Vector2(view.x, view.z).normalized;
+            Vector2 sunHorizontal = new Vector2(sunDir.x, sunDir.z).normalized;
+            float sunward = Mathf.SmoothStep(0, 1, Vector2.Dot(viewHorizontal, sunHorizontal));
+            float luminance = 0.2126f * radiance.r + 0.7152f * radiance.g + 0.0722f * radiance.b;
+            return Color.Lerp(radiance, spectrum * luminance, weight * height * sunward);
         }
 
         /// <summary>

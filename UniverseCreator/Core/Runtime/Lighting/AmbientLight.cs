@@ -17,7 +17,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
 {
     /// <summary>
     /// Builds and applies the sky's own ambient light as a URP L2 probe. The clear-sky
-    /// coefficients come from <see cref="SkyModel.AmbientSH"/>; cloud cover then greys
+    /// coefficients integrate <see cref="SkyModel.SkyRadiance"/> through Unity's diffuse basis; cloud cover then greys
     /// the flat term toward its own luminance, flattens the directional terms toward an
     /// even dome, and dims the whole probe to the overcast fraction of a clear day - so
     /// an overcast ambient is measurably duller and greyer with nothing authored.
@@ -25,13 +25,32 @@ namespace UniverseCreator.TerrainSystem.Lighting
     public static class AmbientLight
     {
         /// <summary>
-        /// The sky's ambient as a URP <see cref="SphericalHarmonicsL2"/>. cloudCover01
-        /// in [0,1] moves the probe from the clear sky toward a flat, grey, dim overcast.
+        /// The sky's cosine-weighted diffuse fill as a Unity <see cref="SphericalHarmonicsL2"/>, before exposure.
         /// </summary>
+        /// <param name="sunDir">Unit world direction to the sun, with +Y up.</param>
+        /// <param name="turbidity">Finite atmospheric turbidity, at least one.</param>
+        /// <param name="cloudCover01">Combined cloud cover, clamped to 0..1; overcast greys, dims and flattens the fill.</param>
+        /// <returns>Linear diffuse radiance per unit albedo; zero lower-hemisphere input. Rebuild only at the existing sky bake cadence.</returns>
         public static SphericalHarmonicsL2 BuildAmbientProbe(
             Vector3 sunDir, float turbidity, float cloudCover01)
         {
-            Color[] sh = SkyModel.AmbientSH(sunDir, turbidity);
+            // UC midday repair: raw radiance SH is not a cosine-convolved Unity ambient probe.
+            // Unity's directional-probe kernel peaks at 2, whereas the normalized L2 cosine kernel peaks at
+            // 1/4 + 1/2 + 5/16 = 17/16. Convert that light API scale to radiance integration (17/32).
+            var probe = new SphericalHarmonicsL2();
+            const int thetaSamples = 8, phiSamples = 16;
+            float dTheta = Mathf.PI * 0.5f / thetaSamples, dPhi = Mathf.PI * 2 / phiSamples;
+            for (int t = 0; t < thetaSamples; t++)
+            {
+                float theta = (t + 0.5f) * dTheta, sine = Mathf.Sin(theta), cosine = Mathf.Cos(theta);
+                float diffuseWeight = sine * dTheta * dPhi / Mathf.PI * (17f / 32f);
+                for (int p = 0; p < phiSamples; p++)
+                {
+                    float phi = (p + 0.5f) * dPhi;
+                    var direction = new Vector3(sine * Mathf.Cos(phi), cosine, sine * Mathf.Sin(phi));
+                    probe.AddDirectionalLight(direction, SkyModel.SkyRadiance(direction, sunDir, turbidity), diffuseWeight);
+                }
+            }
             float cover = Mathf.Clamp01(cloudCover01);
 
             // Overcast dims the whole dome to the same fraction of clear sky the direct
@@ -41,20 +60,19 @@ namespace UniverseCreator.TerrainSystem.Lighting
 
             // Cloud greys the flat term toward its own luminance and flattens the
             // directional terms toward zero, an even sky with no bright side.
-            float lum = 0.2126f * sh[0].r + 0.7152f * sh[0].g + 0.0722f * sh[0].b;
+            float lum = 0.2126f * probe[0, 0] + 0.7152f * probe[1, 0] + 0.0722f * probe[2, 0];
             Color dc = new Color(
-                Mathf.Lerp(sh[0].r, lum, cover),
-                Mathf.Lerp(sh[0].g, lum, cover),
-                Mathf.Lerp(sh[0].b, lum, cover));
+                Mathf.Lerp(probe[0, 0], lum, cover),
+                Mathf.Lerp(probe[1, 0], lum, cover),
+                Mathf.Lerp(probe[2, 0], lum, cover));
             float directional = (1f - cover);
 
-            var probe = new SphericalHarmonicsL2();
             probe[0, 0] = dc.r * dim; probe[1, 0] = dc.g * dim; probe[2, 0] = dc.b * dim;
             for (int i = 1; i < 9; i++)
             {
-                probe[0, i] = sh[i].r * directional * dim;
-                probe[1, i] = sh[i].g * directional * dim;
-                probe[2, i] = sh[i].b * directional * dim;
+                probe[0, i] *= directional * dim;
+                probe[1, i] *= directional * dim;
+                probe[2, i] *= directional * dim;
             }
             return probe;
         }

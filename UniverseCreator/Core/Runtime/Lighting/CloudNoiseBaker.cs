@@ -13,6 +13,7 @@
 // -----------------------------------------------------------------------------
 
 using UnityEngine;
+using System.Threading;
 
 namespace UniverseCreator.TerrainSystem.Lighting
 {
@@ -89,6 +90,24 @@ namespace UniverseCreator.TerrainSystem.Lighting
                 filterMode = FilterMode.Bilinear
             };
 
+            tex.SetPixels32(BuildPixels(seed, res));
+            tex.Apply(false, false);
+            return tex;
+        }
+
+        /// <summary>UC-T08-08: builds the existing seamless RGBA field on a worker, with no Unity object creation or native handles.</summary>
+        /// <param name="seed">Deterministic world seed; each invocation owns its Noise instances.</param>
+        /// <param name="resolution">Power-of-two square edge, 64..256 texels; the existing physical feature scales are retained.</param>
+        /// <param name="cancellation">Optional cancellation checked before allocation and once per row.</param>
+        /// <returns>Owned linear RGBA32 pixels, at most 256 KiB; upload and release on the existing main-thread lighting owner.</returns>
+        /// <exception cref="System.ArgumentOutOfRangeException">Resolution is unsupported.</exception>
+        /// <exception cref="System.OperationCanceledException">The owning world retired the bake.</exception>
+        public static Color32[] BuildPixels(int seed, int resolution, CancellationToken cancellation = default)
+        {
+            if (resolution < 64 || resolution > 256 || (resolution & (resolution - 1)) != 0)
+                throw new System.ArgumentOutOfRangeException(nameof(resolution));
+            cancellation.ThrowIfCancellationRequested();
+            int res = resolution;
             var baseN = new Noise(seed);
             var detailN = baseN.WithSubSeed(1);
             var wispN = baseN.WithSubSeed(2);
@@ -98,6 +117,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
 
             for (int j = 0; j < res; j++)
             {
+                cancellation.ThrowIfCancellationRequested();
                 float v = (float)j / res;
                 for (int i = 0; i < res; i++)
                 {
@@ -112,14 +132,64 @@ namespace UniverseCreator.TerrainSystem.Lighting
                 }
             }
 
-            tex.SetPixels32(pixels);
-            tex.Apply(false, false);
-            return tex;
+            return pixels;
         }
 
         private static byte ToByte(float v01)
         {
             return (byte)(Mathf.Clamp01(v01) * 255f + 0.5f);
+        }
+
+        // Task 38: coverage is a fraction of the tile, while the baked noise only spans part of [0,1].
+        // Calibrate each silhouette once on the worker so camera views resolve their cutoffs in constant time.
+        internal sealed class CoverageField
+        {
+            private const int LastBin = 255;
+            private readonly Vector3[] cutoffs = new Vector3[LastBin + 1];
+            internal readonly Color32[] Pixels;
+
+            internal CoverageField(Color32[] pixels, CancellationToken cancellation)
+            {
+                Pixels = pixels;
+                var plain = new int[LastBin + 1];
+                var eroded = new int[LastBin + 1];
+                var wispy = new int[LastBin + 1];
+                for (int i = 0; i < pixels.Length; i++)
+                {
+                    if ((i & LastBin) == 0) cancellation.ThrowIfCancellationRequested();
+                    Color32 p = pixels[i];
+                    plain[Bin(p.r)]++;
+                    eroded[Bin(p.r - p.g * 0.25f)]++;
+                    wispy[Bin((p.r + Mathf.Max(p.r, p.b)) * 0.5f)]++;
+                }
+
+                int a = 0, b = 0, c = 0, sumA = plain[0], sumB = eroded[0], sumC = wispy[0];
+                for (int i = LastBin; i >= 0; i--)
+                {
+                    int rank = Mathf.Min(pixels.Length - 1, (LastBin - i) * pixels.Length / LastBin);
+                    cutoffs[i] = new Vector3(FindCutoff(plain, rank, ref a, ref sumA),
+                        FindCutoff(eroded, rank, ref b, ref sumB), FindCutoff(wispy, rank, ref c, ref sumC));
+                }
+                cutoffs[0] += Vector3.one / 24f;
+                cutoffs[LastBin] -= Vector3.one / 24f;
+            }
+
+            internal float Cutoff(float coverage, float edge, float stretch)
+            {
+                float index = Mathf.Clamp01(coverage) * LastBin;
+                int low = Mathf.FloorToInt(index);
+                Vector3 value = Vector3.LerpUnclamped(cutoffs[low], cutoffs[Mathf.Min(low + 1, LastBin)], index - low);
+                return edge > 1f ? value.y : stretch > 1f ? value.z : value.x;
+            }
+
+            // [-0.25, 1] includes the entire field after applying the shader's maximum detail erosion.
+            private static int Bin(float byteIntensity) => Mathf.RoundToInt((byteIntensity + LastBin * 0.25f) / 1.25f);
+
+            private static float FindCutoff(int[] histogram, int rank, ref int bin, ref int sum)
+            {
+                while (sum <= rank) sum += histogram[++bin];
+                return bin * (1.25f / LastBin) - 0.25f;
+            }
         }
     }
 }

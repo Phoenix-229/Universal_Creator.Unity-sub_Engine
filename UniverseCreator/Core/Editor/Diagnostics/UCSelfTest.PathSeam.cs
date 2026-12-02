@@ -44,8 +44,8 @@ namespace UniverseCreator.Editor.Diagnostics
             const int res = 17;
             const float mps = 1f;
             const float maxH = 100f;
-            Bounds chunk = new Bounds(new Vector3(8f, 0f, 8f),
-                                      new Vector3((res - 1) * mps, 1000f, (res - 1) * mps));
+            Bounds chunk = new Bounds(new Vector3(8f, maxH * 0.5f, 8f),
+                                      new Vector3((res - 1) * mps, maxH, (res - 1) * mps));
 
             // =============================================================
             //  ConformCorridor: cut, flat band, blend, embankment, clamp
@@ -162,6 +162,240 @@ namespace UniverseCreator.Editor.Diagnostics
             };
             Check(!TerrainShapeApplier.Affects(hole, chunk),
                   "Affects reported a CutOpening request, which the tunnel path handles, not this applier.");
+
+            TestEarthworkCorridorProfile();
+        }
+
+        private static void TestEarthworkCorridorProfile()
+        {
+            const int resZ = 17;
+            const int resX = 25;
+            const float mps = 1f;
+            const float maxH = 100f;
+            Bounds chunk = new Bounds(new Vector3(9f, maxH * 0.5f, 8f), new Vector3(24f, maxH, 16f));
+            TerrainShapeRequest cut = new TerrainShapeRequest
+            {
+                kind = TerrainShapeKind.ConformCorridor,
+                useEarthworkProfile = true,
+                corridor = new[]
+                {
+                    EarthworkSample(0f, 30f),
+                    EarthworkSample(8f, 30f),
+                    EarthworkSample(16f, 30f),
+                },
+                cutFlatHalfWidthMetres = 2.6f,
+                fillFlatHalfWidthMetres = 3f,
+                cutVergeMetres = 0.6f,
+                cutRunPerRise = 1.5f,
+                fillRunPerRise = 2f,
+                batterMaxReachMetres = 6f,
+                endTaperMetres = 2f,
+            };
+            float[,] cutHeights = EarthworkField(resZ, resX, 0.5f);
+            TerrainShapeApplier.ApplyAll(new List<TerrainShapeRequest> { cut }, cutHeights, chunk, mps, maxH);
+
+            CheckClose(cutHeights[5, 11], 0.30f,
+                "earthwork cut omitted the one-cell guard beyond its authored verge");
+            CheckClose(cutHeights[8, 20], 0.40f,
+                "earthwork end taper did not fade to natural ground beyond the road end");
+            CheckClose(cutHeights[8, 21], 0.50f,
+                "earthwork end taper changed ground beyond its reach");
+
+            TerrainShapeRequest fill = new TerrainShapeRequest
+            {
+                kind = TerrainShapeKind.ConformCorridor,
+                useEarthworkProfile = true,
+                corridor = new[]
+                {
+                    EarthworkSample(0f, 70f),
+                    EarthworkSample(8f, 70f),
+                    EarthworkSample(16f, 70f),
+                },
+                cutFlatHalfWidthMetres = 2.6f,
+                fillFlatHalfWidthMetres = 3f,
+                cutVergeMetres = 0.6f,
+                cutRunPerRise = 1.5f,
+                fillRunPerRise = 2f,
+                batterMaxReachMetres = 3f,
+                cutToDaylight = true,
+            };
+            float[,] fillHeights = EarthworkField(resZ, resX, 0.5f);
+            TerrainShapeApplier.ApplyAll(new List<TerrainShapeRequest> { fill }, fillHeights, chunk, mps, maxH);
+            CheckClose(fillHeights[14, 11], 0.685f,
+                "earthwork embankment did not follow its 2:1 fill slope");
+            CheckClose(fillHeights[16, 11], 0.50f,
+                "cut daylighting extended the embankment beyond its authored fill reach");
+
+            Bounds deepChunk = new Bounds(new Vector3(40f, maxH * 0.5f, 40f), new Vector3(80f, maxH, 80f));
+            TerrainShapeRequest deepCut = new TerrainShapeRequest
+            {
+                kind = TerrainShapeKind.ConformCorridor,
+                useEarthworkProfile = true,
+                cutToDaylight = true,
+                corridor = new[]
+                {
+                    EarthworkSample(0f, 40f, 30f),
+                    EarthworkSample(8f, 40f, 30f),
+                    EarthworkSample(16f, 40f, 30f),
+                },
+                cutFlatHalfWidthMetres = 2.6f,
+                fillFlatHalfWidthMetres = 3f,
+                cutVergeMetres = 0.6f,
+                cutRunPerRise = 1.5f,
+                fillRunPerRise = 2f,
+                batterMaxReachMetres = 25f,
+            };
+            float[,] deepCutHeights = EarthworkField(81, 81, 0.5f);
+            TerrainShapeApplier.ApplyAll(new List<TerrainShapeRequest> { deepCut },
+                deepCutHeights, deepChunk, 1f, 100f);
+            CheckClose(deepCutHeights[71, 16], 0.4866667f,
+                "a cut needing more than its authored 25 m reach did not continue along the 1.5:1 profile");
+            CheckClose(deepCutHeights[73, 16], 0.50f,
+                "the extended cut did not daylight back to the original terrain");
+
+            Bounds adjacentCutChunk = new Bounds(new Vector3(20f, 50f, 110f),
+                new Vector3(80f, 100f, 80f));
+            float[,] adjacentCutHeights = EarthworkField(81, 81, 0.5f);
+            Check(TerrainShapeApplier.Affects(new List<TerrainShapeRequest> { deepCut }, adjacentCutChunk,
+                    adjacentCutHeights, 100f, 1f),
+                "a daylighting cut did not keep an adjacent chunk beyond the authored fill reach alive");
+            TerrainShapeApplier.ApplyAll(new List<TerrainShapeRequest> { deepCut },
+                adjacentCutHeights, adjacentCutChunk, 1f, 100f);
+            CheckClose(adjacentCutHeights[0, 28], 0.48f,
+                "a daylighting cut stopped at a connected terrain chunk seam");
+
+            cut.corridor[1].earthworkExcluded = true;
+            cut.corridor[1].earthworkWeight = 0f;
+            float[,] tunnelHeights = EarthworkField(resZ, resX, 0.5f);
+            TerrainShapeApplier.ApplyAll(new List<TerrainShapeRequest> { cut }, tunnelHeights, chunk, mps, maxH);
+            CheckClose(tunnelHeights[8, 11], 0.50f,
+                "earthwork profile modified a tunnel-excluded corridor station");
+
+            Bounds elevatedTerrain = new Bounds(new Vector3(9f, 250f, 8f), new Vector3(24f, 100f, 16f));
+            TerrainShapeRequest elevatedCut = new TerrainShapeRequest
+            {
+                kind = TerrainShapeKind.ConformCorridor,
+                useEarthworkProfile = true,
+                corridor = new[]
+                {
+                    EarthworkSample(0f, 240f),
+                    EarthworkSample(8f, 240f),
+                    EarthworkSample(16f, 240f),
+                },
+                cutFlatHalfWidthMetres = 2.6f,
+                fillFlatHalfWidthMetres = 3f,
+                cutVergeMetres = 0.6f,
+                cutRunPerRise = 1.5f,
+                fillRunPerRise = 2f,
+                batterMaxReachMetres = 10f,
+            };
+            float[,] elevatedCutHeights = EarthworkField(resZ, resX, 0.5f);
+            TerrainShapeApplier.ApplyAll(new List<TerrainShapeRequest> { elevatedCut },
+                elevatedCutHeights, elevatedTerrain, mps, maxH);
+            CheckClose(elevatedCutHeights[8, 8], 0.40f,
+                "earthwork cut did not match the road's world elevation on terrain with a non-zero base");
+            CheckClose(elevatedCutHeights[13, 8], 0.4133333f,
+                "earthwork cut batter did not use world elevation on terrain with a non-zero base");
+
+            elevatedCut.corridor[1].earthworkExcluded = true;
+            elevatedCut.corridor[1].earthworkWeight = 0f;
+            float[,] elevatedTunnelHeights = EarthworkField(resZ, resX, 0.5f);
+            TerrainShapeApplier.ApplyAll(new List<TerrainShapeRequest> { elevatedCut },
+                elevatedTunnelHeights, elevatedTerrain, mps, maxH);
+            CheckClose(elevatedTunnelHeights[8, 8], 0.50f,
+                "tunnel-excluded road terrain was changed on terrain with a non-zero base elevation");
+
+            TerrainShapeRequest elevatedFill = new TerrainShapeRequest
+            {
+                kind = TerrainShapeKind.ConformCorridor,
+                useEarthworkProfile = true,
+                corridor = new[]
+                {
+                    EarthworkSample(0f, 260f),
+                    EarthworkSample(8f, 260f),
+                    EarthworkSample(16f, 260f),
+                },
+                cutFlatHalfWidthMetres = 2.6f,
+                fillFlatHalfWidthMetres = 3f,
+                cutVergeMetres = 0.6f,
+                cutRunPerRise = 1.5f,
+                fillRunPerRise = 2f,
+                batterMaxReachMetres = 10f,
+            };
+            float[,] elevatedFillHeights = EarthworkField(resZ, resX, 0.5f);
+            TerrainShapeApplier.ApplyAll(new List<TerrainShapeRequest> { elevatedFill },
+                elevatedFillHeights, elevatedTerrain, mps, maxH);
+            CheckClose(elevatedFillHeights[8, 8], 0.60f,
+                "earthwork embankment did not hold the road level on terrain with a non-zero base");
+            CheckClose(elevatedFillHeights[13, 8], 0.59f,
+                "earthwork embankment batter did not use world elevation on terrain with a non-zero base");
+
+            TerrainShapeRequest daylightFill = new TerrainShapeRequest
+            {
+                kind = TerrainShapeKind.ConformCorridor,
+                useEarthworkProfile = true,
+                fillToDaylight = true,
+                corridor = new[]
+                {
+                    EarthworkSample(0f, 80f, 260f),
+                    EarthworkSample(8f, 80f, 260f),
+                    EarthworkSample(16f, 80f, 260f),
+                },
+                cutFlatHalfWidthMetres = 2.6f,
+                fillFlatHalfWidthMetres = 3f,
+                cutVergeMetres = 0.6f,
+                cutRunPerRise = 1.5f,
+                fillRunPerRise = 2f,
+                batterMaxReachMetres = 25f,
+            };
+            Bounds remoteFillChunk = new Bounds(new Vector3(8f, 250f, 138f),
+                new Vector3(16f, 100f, 32f));
+            float[,] remoteFillHeights = EarthworkField(33, 17, 0.30f);
+            Check(TerrainShapeApplier.Affects(new List<TerrainShapeRequest> { daylightFill }, remoteFillChunk,
+                    remoteFillHeights, 100f, 1f),
+                "a fill needing more than its authored 25 m reach did not keep the remote chunk alive");
+            TerrainShapeApplier.ApplyAll(new List<TerrainShapeRequest> { daylightFill },
+                remoteFillHeights, remoteFillChunk, 1f, 100f);
+            CheckClose(remoteFillHeights[0, 8], 0.405f,
+                "a daylighting embankment stopped at its authored 25 m reach instead of meeting natural terrain");
+            CheckClose(remoteFillHeights[21, 8], 0.30f,
+                "a daylighting embankment changed terrain beyond its natural-ground daylight point");
+
+            daylightFill.corridor[1].earthworkExcluded = true;
+            daylightFill.corridor[1].earthworkWeight = 0f;
+            float[,] tunnelFillHeights = EarthworkField(33, 17, 0.30f);
+            TerrainShapeApplier.ApplyAll(new List<TerrainShapeRequest> { daylightFill },
+                tunnelFillHeights, remoteFillChunk, 1f, 100f);
+            CheckClose(tunnelFillHeights[0, 8], 0.30f,
+                "fill daylighting modified a tunnel-excluded corridor station");
+        }
+
+        private static TerrainCorridorSample EarthworkSample(float worldX, float roadHeight)
+        {
+            return EarthworkSample(worldX, 8f, roadHeight);
+        }
+
+        private static TerrainCorridorSample EarthworkSample(float worldX, float worldZ, float roadHeight)
+        {
+            return new TerrainCorridorSample
+            {
+                worldX = worldX,
+                worldZ = worldZ,
+                roadHeightMetres = roadHeight,
+                flattenedHalfWidthMetres = 3f,
+                blendOuterHalfWidthMetres = 9f,
+                earthworkWeight = 1f,
+            };
+        }
+
+        private static float[,] EarthworkField(int resZ, int resX, float value)
+        {
+            float[,] field = new float[resZ, resX];
+            for (int z = 0; z < resZ; z++)
+            {
+                for (int x = 0; x < resX; x++) { field[z, x] = value; }
+            }
+            return field;
         }
 
         /// <summary> A straight two-station corridor down the middle row (world z = 8), running the full width of the

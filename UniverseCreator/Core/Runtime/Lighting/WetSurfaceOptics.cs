@@ -2,6 +2,14 @@
 //  Universe Creator - Module 3: Living World
 //
 //  File:    WetSurfaceOptics.cs
+//
+//  KEPT AS A TEST ORACLE, NOT AN ORPHAN (verdict 2026-10-10). No runtime C# calls this, but it
+//  is NOT dead: UC_SurfaceReflectance.hlsl ("the shader mirrors of SpecularOcclusion.cs and
+//  WetSurfaceOptics.cs - the SAME maths") ships that logic on terrain, vegetation and rock, and
+//  the self-test runs THIS as the CPU reference the shader is checked against (the drift guard).
+//  Deleting it would delete that coverage of a shipped feature. Keep; do not "wire" (wiring it at
+//  runtime would duplicate the shader on the CPU). See SUBSYSTEM_WIRING_FIX.md.
+//
 //  Purpose: Turn wetness into the look of wet ground. Outdoors, reflections matter most on wet
 //           surfaces, and § 7 already tracks how wet everything is from rainfall and drying and
 //           where puddles stand in the low ground. This consumes that: a wet surface darkens

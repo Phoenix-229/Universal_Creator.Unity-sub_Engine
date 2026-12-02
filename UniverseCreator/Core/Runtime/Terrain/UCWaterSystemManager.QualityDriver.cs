@@ -64,10 +64,13 @@ namespace UniverseCreator.TerrainSystem
         private AdaptiveQuality qualitySource;
         private AdaptiveQuality.QualityTier lastQualityTier;
         private bool qualityApplied;
+        private ulong lastQualityRegistry;
+        private double nextQualitySourceLookup;
 
         // _WaveOctaves is per-material; driven per renderer through a reused block so the
         // shared material asset is never touched. See the header.
         private static readonly int IdWaveOctaves = Shader.PropertyToID(UCWaterProps.WaveOctaves);
+        private static readonly int IdScreenSpaceEffects = Shader.PropertyToID(UCWaterProps.ScreenSpaceEffects); // UC-T04-08: preserve authored camera-effect settings.
         private static MaterialPropertyBlock s_qualityBlock;
 
         /// <summary>The quality tier in force: the explicit override, or the scene's
@@ -82,10 +85,15 @@ namespace UniverseCreator.TerrainSystem
                 case WaterQualityMode.Medium: return AdaptiveQuality.QualityTier.Medium;
                 case WaterQualityMode.Low:    return AdaptiveQuality.QualityTier.Low;
                 default:
-                    if (qualitySource == null)
-                        qualitySource = FindAnyObjectByType<AdaptiveQuality>();
+                    // UC-T04-11: each world's source stays local; absence is cached for a second instead of a scene search every frame.
+                    if ((qualitySource == null || !qualitySource.isActiveAndEnabled) && Time.realtimeSinceStartupAsDouble >= nextQualitySourceLookup)
+                    {
+                        var world = GetComponentInParent<UniverseCreatorObject>(true);
+                        qualitySource = world != null ? world.GetComponentInChildren<AdaptiveQuality>() : FindAnyObjectByType<AdaptiveQuality>();
+                        nextQualitySourceLookup = Time.realtimeSinceStartupAsDouble + 1;
+                    }
                     return qualitySource != null
-                        ? qualitySource.CurrentTier
+                        && qualitySource.isActiveAndEnabled ? qualitySource.CurrentTier
                         : AdaptiveQuality.QualityTier.High;
             }
         }
@@ -94,7 +102,7 @@ namespace UniverseCreator.TerrainSystem
         private void ApplyQualityIfChanged()
         {
             AdaptiveQuality.QualityTier tier = ResolveQualityTier();
-            if (qualityApplied && tier == lastQualityTier) return;
+            if (qualityApplied && tier == lastQualityTier && lastQualityRegistry == UCWaterVolume.RegistryRevision) return;
             ApplyQuality(tier);
         }
 
@@ -127,10 +135,11 @@ namespace UniverseCreator.TerrainSystem
             // write the result to both the material (_WaveOctaves, what you see) and the
             // buoyancy surface (WaterSurfaceParams.octaves, what floats), which must agree.
             System.Collections.Generic.IReadOnlyList<UCWaterVolume> all = UCWaterVolume.All;
+            var owningWorld = GetComponentInParent<UniverseCreatorObject>(true); // UC-T04-11: another world's material and physics quality remain its own.
             for (int i = 0; i < all.Count; i++)
             {
                 UCWaterVolume v = all[i];
-                if (v == null) continue;
+                if (v == null || v.WorldOwner != owningWorld) continue;
 
                 float authored = UCWaterBody.WaveOctavesFor((WaterBodyKind)(int)v.kind);
                 float octaves = Mathf.Min(authored, q.waveOctaveCeiling);
@@ -143,10 +152,14 @@ namespace UniverseCreator.TerrainSystem
                 if (s_qualityBlock == null) s_qualityBlock = new MaterialPropertyBlock();
                 r.GetPropertyBlock(s_qualityBlock);
                 s_qualityBlock.SetFloat(IdWaveOctaves, octaves);
+                var authoredMaterial = r.sharedMaterial;
+                s_qualityBlock.SetFloat(IdScreenSpaceEffects, q.screenSpaceEffects && authoredMaterial != null && authoredMaterial.HasProperty(IdScreenSpaceEffects) &&
+                    authoredMaterial.GetFloat(IdScreenSpaceEffects) > 0.5f ? 1 : 0); // UC-T04-08: Low tier avoids depth/refraction reads; higher tiers restore authored intent.
                 r.SetPropertyBlock(s_qualityBlock);
             }
 
             lastQualityTier = tier;
+            lastQualityRegistry = UCWaterVolume.RegistryRevision;
             qualityApplied = true;
         }
 

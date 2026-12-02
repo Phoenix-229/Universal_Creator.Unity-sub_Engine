@@ -79,23 +79,25 @@ namespace UniverseCreator.Nodes.Creators
         // What still limits it is the terrain: every lake has to be a real basin
         // holding MinLakeAreaSquareMetres of water deeper than Min Lake Depth, so a
         // world without that many basins produces fewer lakes than were asked for.
-        [Tooltip("Lakes to place. 0 uses Lake Coverage instead; a typed count overrides it.")]
+        /// <summary>UC-T03-08: absolute lake count in 0..4096; zero uses automatic distribution or legacy Lake Coverage.</summary>
+        [Tooltip("Lakes to place, 0..4096. 0 uses automatic distribution or Lake Coverage; a positive count overrides density.")]
         public int targetLakeCount = 0;
 
         [Header("Lake Coverage")]
         [Range(0f, 1f)]
         [Tooltip("Fraction of terrain chunks eligible for procedural lakes.")]
         public float lakeChunkPercentage = 0.24f;
+        /// <summary>UC-T03-08: optional world-area count and area scaling; positive Target Lake Count remains an absolute override.</summary>
+        public LakeDistributionSettings lakeDistribution = new LakeDistributionSettings();
+        /// <summary>UC-T03-08: minimum eligible lake area in square metres, finite and nonnegative; absolute or scaled as configured above.</summary>
+        public float minimumAreaSquareMetres = HydrologyGenerator.MinLakeAreaSquareMetres;
 
         [Header("Lake Outflow")]
-        // A lake with an inflow must have an outflow, or it is a sink and not a lake.
-        // Counted as a fraction of the world's chunks for the same reason the lakes
-        // are: the number of drain-out rivers a landscape supports scales with its
-        // area, not with a fixed figure. At 8% against the 24% lake coverage, about
-        // one lake in three overflows into a river - so a 5x5 world gets 6 lakes and
-        // 2 outlets, and a 10x10 world gets 24 lakes and 8 outlets.
+        // UC-T03-03: this stored request is not consumed by the current spawner;
+        // directed lake-outlet generation is tracked by UC-T03-07.
+        /// <summary>Reserved outlet coverage fraction, 0..1; currently has no generation effect.</summary>
         [Range(0f, 1f)]
-        [Tooltip("Fraction of terrain chunks that get a lake drain-out river.")]
+        [Tooltip("Currently unused. This stored coverage request does not generate lake outlet rivers.")]
         public float lakeOutletChunkPercentage = 0.08f;
 
         [Header("Ocean")]
@@ -209,14 +211,21 @@ namespace UniverseCreator.Nodes.Creators
             if (stop != null && stop.StopRequested) return null;
             if (solve == null) return dst;
 
-            float[] worldLevel = LakeFillNode.LakeSurface(solve, floor, sea,
-                                                          HydrologyGenerator.MinLakeAreaSquareMetres, stop);
+            // UC-T03-08: automatic world targets and authored count overrides only select existing pools.
+            var distribution = (lakeDistribution ?? new LakeDistributionSettings()).Resolve(
+                (double)tile.fullWorldSize.x * tile.fullWorldSize.z, 0, Mathf.Clamp01(lakeChunkPercentage),
+                targetLakeCount, minimumAreaSquareMetres);
+            int maximumCount = targetLakeCount > 0 || (lakeDistribution != null && lakeDistribution.scaleToWorld) ? distribution.TargetCount : -1;
+            using var lakeSelectionMemory = tile.ReserveProductMemory(4096L + (long)solve.resX * solve.resZ * 64L); // UC-T03-08: owned until final mask sampling completes.
+            float[] worldLevel = LakeFillNode.LakeSurface(solve, floor, sea, distribution.MinimumAreaM2,
+                distribution.MaximumAreaM2, maximumCount, out var report, stop);
             if (stop != null && stop.StopRequested) return null;
+            LakeDistributionGraphPublication.Publish(tile, id + ":lakes", report, src, solve, worldLevel, null, stop);
 
             // Minimum, not bilinear: inside a body all four cells hold the same level so
             // the read is exactly flat, and at the rim it keeps the surface at its spill
             // elevation instead of letting it ramp up the bank.
-            float[] level = solve.ReadAtChunk(worldLevel, dst, WorldRead.Minimum);
+            float[] level = solve.ReadAtChunk(worldLevel, dst, WorldRead.Minimum, stop); // UC-T03-04: cancel during chunk reads.
             if (stop != null && stop.StopRequested) return null;
 
             float band = Mathf.Max(1e-4f, depthNormalise) * Mathf.Clamp01(shoreSoftness);

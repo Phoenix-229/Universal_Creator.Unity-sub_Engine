@@ -30,6 +30,7 @@
 // -----------------------------------------------------------------------------
 
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace UniverseCreator.TerrainSystem
 {
@@ -51,6 +52,90 @@ namespace UniverseCreator.TerrainSystem
         private static readonly int GodRaysId = Shader.PropertyToID("_UCUnderwaterGodRays");
         private static readonly int CausticParamsId = Shader.PropertyToID("_UCUnderwaterCausticParams");
         private static readonly int SunId = Shader.PropertyToID("_UCUnderwaterSun");
+        private static readonly int DepthAvailableId = Shader.PropertyToID("_UCWaterDepthAvailable");
+        private static readonly int OpaqueAvailableId = Shader.PropertyToID("_UCWaterOpaqueAvailable");
+
+        // Task 37: restore both the interrupted camera's medium and the render textures it can sample.
+        private static readonly ShaderState[] CameraStates = new ShaderState[8];
+        private static int cameraDepth, overflowDepth;
+        private static Vector3 overflowInputs;
+
+        private struct ShaderState
+        {
+            internal Camera Camera;
+            internal float Caustics, GodRays;
+            internal Color Tint;
+            internal Vector4 Parameters, CausticParameters, Sun;
+            internal Vector3 Inputs;
+            internal bool ChangesMedium;
+        }
+
+        internal static void ResetCameraViews()
+        {
+            System.Array.Clear(CameraStates, 0, CameraStates.Length);
+            cameraDepth = overflowDepth = 0;
+            SetCameraInputs(Vector3.zero);
+        }
+
+        private static Vector3 GetCameraInputs() => new Vector3(Shader.GetGlobalFloat(OnId),
+            Shader.GetGlobalFloat(DepthAvailableId), Shader.GetGlobalFloat(OpaqueAvailableId));
+
+        private static void SetCameraInputs(Vector3 inputs)
+        {
+            Shader.SetGlobalFloat(OnId, inputs.x);
+            Shader.SetGlobalFloat(DepthAvailableId, inputs.y);
+            Shader.SetGlobalFloat(OpaqueAvailableId, inputs.z);
+        }
+
+        internal static void BeginCameraView(Camera camera, bool depthAvailable, bool opaqueAvailable)
+        {
+            if (cameraDepth == CameraStates.Length)
+            {
+                if (overflowDepth++ == 0) overflowInputs = GetCameraInputs();
+                SetCameraInputs(Vector3.zero);
+                return;
+            }
+
+            ref ShaderState previous = ref CameraStates[cameraDepth++];
+            previous.Camera = camera;
+            previous.Inputs = GetCameraInputs();
+            SetCameraInputs(new Vector3(0f, depthAvailable ? 1f : 0f, opaqueAvailable ? 1f : 0f));
+            if (!camera.TryGetComponent<UCUnderwaterView>(out var view) || !view.isActiveAndEnabled ||
+                (!Application.isPlaying && !view.evaluateInEditor))
+                return;
+
+            previous.ChangesMedium = true;
+            previous.Tint = Shader.GetGlobalColor(ColorId);
+            previous.Parameters = Shader.GetGlobalVector(ParamsId);
+            previous.Caustics = Shader.GetGlobalFloat(CausticsId);
+            previous.GodRays = Shader.GetGlobalFloat(GodRaysId);
+            previous.CausticParameters = Shader.GetGlobalVector(CausticParamsId);
+            previous.Sun = Shader.GetGlobalVector(SunId);
+            try { view.Evaluate(); }
+            catch { EndCameraView(camera); throw; }
+        }
+
+        internal static void EndCameraView(Camera camera)
+        {
+            if (overflowDepth > 0)
+            {
+                if (--overflowDepth == 0) SetCameraInputs(overflowInputs);
+                return;
+            }
+            if (cameraDepth == 0 || CameraStates[cameraDepth - 1].Camera != camera) return;
+            ShaderState previous = CameraStates[--cameraDepth];
+            CameraStates[cameraDepth] = default;
+            if (previous.ChangesMedium)
+            {
+                Shader.SetGlobalColor(ColorId, previous.Tint);
+                Shader.SetGlobalVector(ParamsId, previous.Parameters);
+                Shader.SetGlobalFloat(CausticsId, previous.Caustics);
+                Shader.SetGlobalFloat(GodRaysId, previous.GodRays);
+                Shader.SetGlobalVector(CausticParamsId, previous.CausticParameters);
+                Shader.SetGlobalVector(SunId, previous.Sun);
+            }
+            SetCameraInputs(previous.Inputs);
+        }
 
         [Header("Transition")]
         [Tooltip("Depth in metres over which the effect fades in as the camera crosses " +
@@ -151,13 +236,10 @@ namespace UniverseCreator.TerrainSystem
         /// <summary>The body the camera is currently in, or null.</summary>
         public UCWaterVolume Volume { get; private set; }
 
-        private void OnEnable() { Apply(0f, null, 0f); }
+        private UniverseCreatorObject localWeatherWorld; // UC-T08-05: cache the weather owner until the submerged world changes or its manager retires.
+        private UCWeatherSystemManager localWeatherOwner;
 
-        // Cleared on disable, or a camera that stops running leaves the whole scene
-        // tinted for every other camera - the globals outlive the component.
         private void OnDisable() { Clear(); }
-
-        private void OnDestroy() { Clear(); }
 
         // LateUpdate, not Update: the camera may be moved by a follow script this
         // frame, and reading its position before that runs measures where it was.
@@ -167,6 +249,8 @@ namespace UniverseCreator.TerrainSystem
         // not rendering anything - and each answer walks the scene's water volumes.
         private void LateUpdate()
         {
+            // URP samples the live eye position once, immediately before its draw.
+            if (GraphicsSettings.currentRenderPipeline is UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset) return;
             if (!Application.isPlaying && !evaluateInEditor)
             {
                 // Cleared once on the way into the gated state. A preview that was
@@ -187,8 +271,9 @@ namespace UniverseCreator.TerrainSystem
 
         /// <summary>
         /// Samples the water at the camera and pushes the result to the shaders.
-        /// Public so an editor preview or a cutscene can drive it directly.
+        /// An editor preview or cutscene can drive it directly on the main thread.
         /// </summary>
+        /// <remarks>URP resamples at the start of the camera render and restores the incoming shader state at the end.</remarks>
         public void Evaluate()
         {
             Vector3 eye = transform.position;
@@ -239,7 +324,16 @@ namespace UniverseCreator.TerrainSystem
             // WeatherVisibilityScale layers the weather's murk on top of the authored
             // dial; it is clamped to at most 1 so weather only ever THICKENS the water,
             // never makes a silty river read clearer than the author set it to.
-            float weatherMurk = Mathf.Clamp(WeatherVisibilityScale, 0.05f, 1f);
+            // UC-T08-05: the actual submerged body selects the weather owner; another world's adapter cannot replace its murk.
+            if (!ReferenceEquals(localWeatherWorld, v.WorldOwner) || localWeatherOwner == null)
+            {
+                localWeatherWorld = v.WorldOwner;
+                localWeatherOwner = localWeatherWorld != null ? UCWeatherSystemManager.FindForWorld(localWeatherWorld.transform) : null;
+            }
+            var localWeather = localWeatherOwner;
+            var local = localWeather != null ? localWeather.SampleEnvironmentAt(transform.position).Weather : default;
+            float weatherMurk = Mathf.Clamp(localWeather != null ? UCWaterWeatherCoupling.MurkVisibilityScaleFor(local.stormActivity,
+                local.precipitationMmPerHour) : v.WorldOwner != null ? 1 : WeatherVisibilityScale, 0.05f, 1f);
             visibility = Mathf.Max(0.5f, visibility * Mathf.Max(0.05f, visibilityScale) * weatherMurk);
 
             Color c = v.underwaterColor * Mathf.Max(0f, v.underwaterBrightness);
@@ -284,7 +378,7 @@ namespace UniverseCreator.TerrainSystem
             submerged = false;
             depthMetres = 0f;
             Volume = null;
-            Shader.SetGlobalFloat(OnId, 0f);
+            if (cameraDepth == 0) Shader.SetGlobalFloat(OnId, 0f);
         }
 
         // Edit mode has no Time.time that advances, so a scene view camera under water

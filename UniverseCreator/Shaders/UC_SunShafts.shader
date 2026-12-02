@@ -82,6 +82,28 @@ Shader "UniverseCreator/SunShafts"
             }
             ENDHLSL
         }
+
+        // Copy pass (index 1): the owning feature smears into a transient (pass 0) reading the
+        // camera colour, then uses this to write the transient back over the camera colour - a
+        // single pass cannot read and write one attachment, so the composite is a ping.
+        Pass
+        {
+            Name "Copy"
+
+            HLSLPROGRAM
+            #pragma vertex Vert
+            #pragma fragment FragCopy
+            #pragma target 3.5
+
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"
+
+            half4 FragCopy(Varyings IN) : SV_Target
+            {
+                return SAMPLE_TEXTURE2D_X(_BlitTexture, sampler_LinearClamp, IN.texcoord);
+            }
+            ENDHLSL
+        }
     }
 
     Fallback Off

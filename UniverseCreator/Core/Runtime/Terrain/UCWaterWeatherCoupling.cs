@@ -237,6 +237,37 @@ namespace UniverseCreator.TerrainSystem
                 PushBodyWeather(v, stormAmp, ice);
             }
         }
+
+        // UC-T08-05: production adapters sample each registered body's location and filter the existing world ownership.
+        // The legacy explicit scene-wide Apply(in WeatherState) remains available for standalone callers and fixtures.
+        internal static void Apply(UniverseCreatorObject world, UCWeatherSystemManager weather)
+        {
+            if (weather != null && !ReferenceEquals(weather.GetComponentInParent<UniverseCreatorObject>(true), world))
+                throw new System.ArgumentException("Water weather owner belongs to another world.", nameof(weather));
+            var all = UCWaterVolume.All;
+            for (int i = 0; i < all.Count; i++)
+            {
+                UCWaterVolume volume = all[i];
+                if (volume == null || !ReferenceEquals(volume.WorldOwner, world)) continue;
+                WeatherState local = weather != null ? weather.SampleEnvironmentAt(volume.transform.position).Weather : UCWeatherSystemManager.DefaultWeather();
+                PushBodyWeather(volume, StormAmpFor(local.stormActivity), IceCoverFor((WaterBodyKind)(int)volume.kind, local.temperature));
+            }
+            UCWaterRippleSim sim = UCWaterRippleSim.Active;
+            if (sim != null && ReferenceEquals(sim.GetComponentInParent<UniverseCreatorObject>(true), world))
+            {
+                float rain = weather != null ? weather.SampleEnvironmentAt(sim.transform.position).Weather.precipitationMmPerHour : 0;
+                sim.rainDropsPerSecond = RainDropsPerSecond(rain, sim.worldSize);
+            }
+        }
+
+        internal static void Calm(UniverseCreatorObject world)
+        {
+            var all = UCWaterVolume.All;
+            for (int i = 0; i < all.Count; i++)
+                if (all[i] != null && ReferenceEquals(all[i].WorldOwner, world)) PushBodyWeather(all[i], StormAmpCalm, 0);
+            UCWaterRippleSim sim = UCWaterRippleSim.Active;
+            if (sim != null && ReferenceEquals(sim.GetComponentInParent<UniverseCreatorObject>(true), world)) sim.rainDropsPerSecond = 0;
+        }
         /// <summary>
         /// Returns the whole world's water to calm: no rain, no storm swell, no ice, and
         /// a clear underwater view. Called when the weather world goes away, so a surface

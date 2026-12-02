@@ -77,15 +77,15 @@ namespace UniverseCreator.TerrainSystem.Lighting
         public const string ShaderName = "Hidden/UniverseCreator/ContactShadow";
 
         private Material m_Material;
-        private ContactShadowPass m_Pass;
+        private LightingCameraPasses<ContactShadowPass> m_Passes;
 
         public override void Create()
         {
-            m_Pass = new ContactShadowPass();
+            m_Passes?.Dispose(); // UC-T08-11: recreation retires the previous per-camera native resources.
+            m_Passes = new LightingCameraPasses<ContactShadowPass>(() => new ContactShadowPass { renderPassEvent = RenderPassEvent.AfterRenderingPrePasses + 2 }, () => this != null && isActive);
             // Right after URP's Screen Space Shadows pass (AfterRenderingPrePasses+1),
             // so the global cascade texture exists to be read and re-minned before
             // any opaque surface samples it.
-            m_Pass.renderPassEvent = RenderPassEvent.AfterRenderingPrePasses + 2;
             TryLoadMaterial();
         }
 
@@ -101,16 +101,22 @@ namespace UniverseCreator.TerrainSystem.Lighting
             if (cam.cameraType == CameraType.Preview) return;
             if (!renderingData.shadowData.supportsMainLightShadows) return;
 
-            m_Pass.Setup(m_Material, settings);
-            renderer.EnqueuePass(m_Pass);
+            var pass = m_Passes?.For(cam.camera); if (pass == null) return;
+            var lighting = pass.LightingFor(cam.camera);
+            if (lighting == null || !lighting.isActiveAndEnabled || !lighting.lightingEnabled || !lighting.ResolvedTierSettings.contactShadows)
+            { pass.Dispose(); return; } // UC-T08-12: release native history and reuse the managed pass when this world's tier disables it.
+            pass.Setup(m_Material, settings, lighting.settings.contactShadowLength);
+            renderer.EnqueuePass(pass);
         }
 
         protected override void Dispose(bool disposing)
         {
-            m_Pass?.Dispose();
+            m_Passes?.Dispose(); m_Passes = null;
             CoreUtils.Destroy(m_Material);
             m_Material = null;
         }
+
+        private void OnDisable() => Dispose(); // UC-T08-11: asset unload/destruction also releases subscribed owners.
 
         private bool TryLoadMaterial()
         {
@@ -121,7 +127,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
             return m_Material != null;
         }
 
-        private sealed class ContactShadowPass : ScriptableRenderPass
+        private sealed class ContactShadowPass : ScriptableRenderPass, System.IDisposable
         {
             private static readonly int s_Params      = Shader.PropertyToID("_UCContactShadowParams");
             private static readonly int s_SSShadowId   = Shader.PropertyToID("_ScreenSpaceShadowmapTexture");
@@ -133,7 +139,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
             private static readonly int s_TemporalWeight = Shader.PropertyToID("_UCContactTemporalWeight");
 
             private Material m_Material;
-            private Settings m_Settings;
+            private readonly Settings m_Settings = new Settings(); // UC-T08-12: copied pass-local settings survive sibling camera setup.
 
             // Ping-pong history: read [prev], write [cur], swap each frame. r = the
             // accumulated occlusion, g = the eye depth it was accumulated at (so the
@@ -142,16 +148,21 @@ namespace UniverseCreator.TerrainSystem.Lighting
             private int m_Cur;
             private bool m_HistoryValid;
             private Matrix4x4 m_PrevViewProj = Matrix4x4.identity;
+            private readonly LightingHistoryKey historyKey = new LightingHistoryKey();
+            internal UCLightingSystemManager LightingFor(Camera camera) => historyKey.LightingFor(camera);
 
             public ContactShadowPass()
             {
                 profilingSampler = new ProfilingSampler("UC Contact Shadows");
             }
 
-            public void Setup(Material material, Settings settings)
+            public void Setup(Material material, Settings settings, float contactLength)
             {
                 m_Material = material;
-                m_Settings = settings;
+                m_Settings.contactShadowLength = Mathf.Clamp(contactLength, 0.05f, 2);
+                m_Settings.stepCount = Mathf.Clamp(settings.stepCount, 4, 32);
+                m_Settings.intensity = Mathf.Clamp01(settings.intensity);
+                m_Settings.temporalWeight = Mathf.Clamp(settings.temporalWeight, 0, 0.98f);
                 // World position is reconstructed from depth; motion vectors carry the
                 // per-pixel reprojection (camera AND object motion) for the temporal pass.
                 ConfigureInput(ScriptableRenderPassInput.Depth |
@@ -232,6 +243,9 @@ namespace UniverseCreator.TerrainSystem.Lighting
                 // Ping-pong the persistent full-res history. A resize invalidates it: the
                 // old texels no longer map to the new frame, so we reject rather than smear.
                 RenderTextureDescriptor camDesc = cameraData.cameraTargetDescriptor;
+                if (camDesc.dimension != TextureDimension.Tex2D || camDesc.volumeDepth > 1) return; // UC-T08-11: cascade shadows remain usable on unsupported XR views.
+                if (historyKey.Changed(cameraData.camera, camDesc, cameraData.camera.nonJitteredProjectionMatrix, Time.frameCount,
+                    new Vector4(m_Settings.contactShadowLength, m_Settings.stepCount, m_Settings.intensity, m_Settings.temporalWeight))) m_HistoryValid = false;
                 int prev = m_Cur;
                 int cur  = m_Cur ^ 1;
                 bool sizeChanged =

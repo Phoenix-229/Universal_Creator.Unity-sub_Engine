@@ -65,14 +65,14 @@ namespace UniverseCreator.TerrainSystem.Lighting
         public const string ShaderName = "Hidden/UniverseCreator/SSR";
 
         private Material m_Material;
-        private ScreenSpaceReflectionPass m_Pass;
+        private LightingCameraPasses<ScreenSpaceReflectionPass> m_Passes;
 
         public override void Create()
         {
-            m_Pass = new ScreenSpaceReflectionPass();
+            m_Passes?.Dispose(); // UC-T08-11: renderer recreation retires old native histories first.
+            m_Passes = new LightingCameraPasses<ScreenSpaceReflectionPass>(() => new ScreenSpaceReflectionPass { renderPassEvent = RenderPassEvent.BeforeRenderingTransparents }, () => this != null && isActive);
             // After opaque colour exists (the march samples it as the reflected radiance) but
             // before transparents, so transparent surfaces are lit over the reflected result.
-            m_Pass.renderPassEvent = RenderPassEvent.BeforeRenderingTransparents;
             TryLoadMaterial();
         }
 
@@ -83,16 +83,22 @@ namespace UniverseCreator.TerrainSystem.Lighting
             ref CameraData cam = ref renderingData.cameraData;
             if (cam.cameraType == CameraType.Preview || cam.cameraType == CameraType.Reflection) return;
 
-            m_Pass.Setup(m_Material, settings);
-            renderer.EnqueuePass(m_Pass);
+            var pass = m_Passes?.For(cam.camera); if (pass == null) return; // UC-T08-11: camera overflow retains the existing cheap reflection fallback.
+            var lighting = pass.LightingFor(cam.camera);
+            if (lighting == null || !lighting.isActiveAndEnabled || !lighting.lightingEnabled || !lighting.ResolvedTierSettings.screenSpaceReflections)
+            { pass.Dispose(); return; } // UC-T08-12: retain the small managed pass, release native history without allocating every disabled frame.
+            pass.Setup(m_Material, settings);
+            renderer.EnqueuePass(pass);
         }
 
         protected override void Dispose(bool disposing)
         {
-            m_Pass?.Dispose();
+            m_Passes?.Dispose(); m_Passes = null;
             CoreUtils.Destroy(m_Material);
             m_Material = null;
         }
+
+        private void OnDisable() => Dispose(); // UC-T08-11: asset unload/destruction also releases subscribed owners.
 
         private bool TryLoadMaterial()
         {
@@ -108,7 +114,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
         /// colour). History carries the accumulated reflection across frames and is reprojected
         /// through last frame's view-projection; a depth mismatch on reprojection rejects it.
         /// </summary>
-        private sealed class ScreenSpaceReflectionPass : ScriptableRenderPass
+        private sealed class ScreenSpaceReflectionPass : ScriptableRenderPass, System.IDisposable
         {
             private Material m_Material;
             private int m_StepBudget = LightingConstants.SsrStepBudgetDefault;
@@ -123,6 +129,8 @@ namespace UniverseCreator.TerrainSystem.Lighting
             private int m_Cur;
             private bool m_HistoryValid;
             private Matrix4x4 m_PrevViewProj = Matrix4x4.identity;
+            private readonly LightingHistoryKey historyKey = new LightingHistoryKey();
+            internal UCLightingSystemManager LightingFor(Camera camera) => historyKey.LightingFor(camera);
 
             private static readonly int s_Params       = Shader.PropertyToID("_UCSSRParams");
             private static readonly int s_HalfTexel     = Shader.PropertyToID("_UCSSRHalfTexel");
@@ -131,6 +139,8 @@ namespace UniverseCreator.TerrainSystem.Lighting
             private static readonly int s_TraceTex      = Shader.PropertyToID("_UCSSRTrace");
             private static readonly int s_HistoryTex    = Shader.PropertyToID("_UCSSRHistory");
             private static readonly int s_ResultTex     = Shader.PropertyToID("_UCSSRResult");
+            private static readonly int s_SurfaceTex    = Shader.PropertyToID("_UCSSRSurface");
+            private static readonly ShaderTagId s_SurfaceTag = new ShaderTagId("UCReflectionMask");
 
             public void Setup(Material material, Settings s)
             {
@@ -169,6 +179,11 @@ namespace UniverseCreator.TerrainSystem.Lighting
                 public TextureHandle history;  // prev-frame history, bound for the temporal read
             }
 
+            private class SurfacePassData
+            {
+                public RendererListHandle renderers;
+            }
+
             // Half-resolution RGBA16F: HDR reflected radiance in rgb, alpha carries the eye
             // depth the sample was accumulated at (the reprojection reads it to reject).
             private static void EnsureHistory(ref RTHandle handle, in RenderTextureDescriptor cameraDesc)
@@ -195,6 +210,31 @@ namespace UniverseCreator.TerrainSystem.Lighting
                 if (!color.IsValid() || !depth.IsValid()) return;   // no-op: grid+sky light the frame
 
                 RenderTextureDescriptor camDesc = cameraData.cameraTargetDescriptor;
+                if (camDesc.dimension != TextureDimension.Tex2D || camDesc.volumeDepth > 1) return; // Explicit mono-camera fallback; XR histories require a separate verified view contract.
+                if (!resourceData.activeDepthTexture.IsValid()) return;
+
+                // UC midday repair: normals alpha has no roughness contract in URP. Only material-owned passes publish eligibility.
+                // Full-resolution RG8 is transient and Ultra-only; share camera depth/MSAA and preserve sharp dry/wet boundaries.
+                var surfaceDesc = camDesc;
+                surfaceDesc.depthBufferBits = 0; surfaceDesc.graphicsFormat = GraphicsFormat.R8G8_UNorm;
+                surfaceDesc.bindMS = false;
+                var surface = UniversalRenderer.CreateRenderGraphTexture(renderGraph, surfaceDesc, "_UCSSRSurface", true);
+                var rendering = frameData.Get<UniversalRenderingData>();
+                var drawing = RenderingUtils.CreateDrawingSettings(s_SurfaceTag, rendering, cameraData,
+                    frameData.Get<UniversalLightData>(), cameraData.defaultOpaqueSortFlags);
+                var filtering = new FilteringSettings(RenderQueueRange.opaque, cameraData.camera.cullingMask);
+                var renderers = renderGraph.CreateRendererList(new RendererListParams(rendering.cullResults, drawing, filtering));
+                using (var b = renderGraph.AddRasterRenderPass<SurfacePassData>("UC SSR Surface", out var d))
+                {
+                    d.renderers = renderers;
+                    b.SetRenderAttachment(surface, 0, AccessFlags.Write);
+                    b.SetRenderAttachmentDepth(resourceData.activeDepthTexture, AccessFlags.Read);
+                    b.UseRendererList(renderers); b.UseAllGlobalTextures(true);
+                    b.SetGlobalTextureAfterPass(surface, s_SurfaceTex);
+                    b.SetRenderFunc((SurfacePassData data, RasterGraphContext ctx) => ctx.cmd.DrawRendererList(data.renderers));
+                }
+                if (historyKey.Changed(cameraData.camera, camDesc, cameraData.camera.nonJitteredProjectionMatrix, Time.frameCount,
+                    new Vector4(m_StepBudget, m_Intensity, m_TemporalWeight, m_MaxRoughness))) m_HistoryValid = false;
                 int halfW = Mathf.Max(1, camDesc.width  / 2);
                 int halfH = Mathf.Max(1, camDesc.height / 2);
 
@@ -234,6 +274,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
                     d.ssrParams = ssrParams; d.halfTexel = halfTexel;
                     d.prevViewProj = m_PrevViewProj; d.historyValid = historyValid;
                     b.SetRenderAttachment(trace, 0, AccessFlags.Write);
+                    b.UseTexture(surface, AccessFlags.Read);
                     b.UseTexture(depth, AccessFlags.Read);
                     b.UseAllGlobalTextures(true);
                     b.AllowGlobalStateModification(true);
@@ -270,6 +311,7 @@ namespace UniverseCreator.TerrainSystem.Lighting
                     d.ssrParams = ssrParams; d.halfTexel = halfTexel;
                     d.prevViewProj = m_PrevViewProj; d.historyValid = historyValid;
                     b.SetRenderAttachment(color, 0, AccessFlags.Write);
+                    b.UseTexture(surface, AccessFlags.Read);
                     b.UseTexture(depth, AccessFlags.Read);
                     b.UseAllGlobalTextures(true);
                     b.SetRenderFunc((PassData data, RasterGraphContext ctx) => Exec(data, ctx));

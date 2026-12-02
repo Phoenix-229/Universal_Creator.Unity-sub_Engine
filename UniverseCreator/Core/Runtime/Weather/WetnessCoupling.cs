@@ -37,6 +37,18 @@ namespace UniverseCreator.Weather
     {
         /// <summary>The shipped wetness global: x = wetness, y = rain intensity, z = humidity, w = live flag.</summary>
         public static readonly int WetParamsId = Shader.PropertyToID("_UCWetParams");
+        /// <summary>UC-T08-09: x = sampled snow cover (10 cm gives full cover), y = runtime storage enabled; zero retains existing authored seasonal snow.</summary>
+        public static readonly int SurfaceSnowId = Shader.PropertyToID("_UCSurfaceSnow");
+
+        /// <summary>Publishes optional local stored snow to existing terrain/rock/vegetation materials, without changing their textures.</summary>
+        /// <param name="depthMetres">Finite nonnegative display snow depth in metres; cover saturates at 0.1 m.</param>
+        /// <param name="enabled">True selects sampled runtime snow; false retains the material's authored seasonal path.</param>
+        /// <exception cref="System.ArgumentOutOfRangeException">Depth is nonfinite or negative; bindings remain unchanged.</exception>
+        public static void PublishSurfaceSnow(float depthMetres, bool enabled)
+        {
+            if (!ClimateBaselineProduct.Finite(depthMetres) || depthMetres < 0) throw new System.ArgumentOutOfRangeException(nameof(depthMetres));
+            Shader.SetGlobalVector(SurfaceSnowId, enabled ? new Vector4(Mathf.Clamp01(depthMetres / 0.1f), 1, 0, 0) : Vector4.zero);
+        }
 
         /// <summary>
         /// Publishes the world's wetness for the frame. All three inputs are clamped to
@@ -58,6 +70,7 @@ namespace UniverseCreator.Weather
         public static void Clear()
         {
             Shader.SetGlobalVector(WetParamsId, Vector4.zero);
+            Shader.SetGlobalVector(SurfaceSnowId, Vector4.zero);
         }
     }
 }

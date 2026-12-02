@@ -32,10 +32,18 @@ namespace UniverseCreator.Nodes.Outputs
 
         public override Port[] GetInputs() { return SplatInputs; }
 
-        /// <summary>Unity terrain layer indices these masks write to.</summary>
+        // UC-T03-03: retain serialized values while exposing the current fixed-slot writer contract.
+        /// <summary>Legacy layer index; currently unused. Layer 0 input always writes output slot 0.</summary>
+        [Tooltip("Currently unused. Layer 0 input writes terrain layer 0 regardless of this value.")]
         public int layerIndex0;
+        /// <summary>Legacy layer index; currently unused. Layer 1 input always writes output slot 1.</summary>
+        [Tooltip("Currently unused. Layer 1 input writes terrain layer 1 regardless of this value.")]
         public int layerIndex1 = 1;
+        /// <summary>Legacy layer index; currently unused. Layer 2 input always writes output slot 2.</summary>
+        [Tooltip("Currently unused. Layer 2 input writes terrain layer 2 regardless of this value.")]
         public int layerIndex2 = 2;
+        /// <summary>Legacy layer index; currently unused. Layer 3 input always writes output slot 3.</summary>
+        [Tooltip("Currently unused. Layer 3 input writes terrain layer 3 regardless of this value.")]
         public int layerIndex3 = 3;
 
         protected override void WriteOutput(Matrix src, TileData tile, StopToken stop)

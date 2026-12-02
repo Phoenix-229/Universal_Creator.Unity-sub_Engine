@@ -526,7 +526,7 @@ namespace UniverseCreator.Editor.Diagnostics
                 // vegetation tick, so after a roll-over like the one above the year
                 // and the season disagreed and nothing reported it.
                 CheckWithin(weather.seasonPhase,
-                            ClockMath.WinterPhase01(rolled.dayOfYear), 1e-4f,
+                            ClockMath.WinterPhase01(rolled.dayOfYear, rolled.secondsOfDay), 1e-4f,
                             "W-03 the season must be derived from the clock's day, "
                             + "not accumulated separately");
 
@@ -950,10 +950,11 @@ namespace UniverseCreator.Editor.Diagnostics
                                 sample.lunarDeclinationDeg,
                                 ClockMath.LunarHourAngleDeg(
                                     sample.hourAngleDeg,
-                                    ClockMath.WinterPhase01(sample.dayOfYear),
+                                    ClockMath.WinterPhase01(sample.dayOfYear, sample.secondsOfDay),
                                     sample.lunarPhase01,
                                     ClockMath.LunarEclipticLatitudeDeg(
-                                        sample.dayOfYear, sample.year),
+                                        // UC Scene/Play: verify the same fractional-day instant as the clock.
+                                        sample.dayOfYear, sample.year, sample.secondsOfDay),
                                     weather.axialTiltDeg)),
                             1e-3f,
                             "W-07 the clock's moon elevation must be the shared "

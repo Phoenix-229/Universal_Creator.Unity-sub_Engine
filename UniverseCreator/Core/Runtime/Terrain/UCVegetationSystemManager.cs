@@ -145,6 +145,38 @@ namespace UniverseCreator.TerrainSystem
         [Tooltip("Metres over which the billboard crossfade happens. Zero pops.")]
         public float billboardFadeLengthMetres = 20f;
 
+        // PERF-2. The instances this world has had taken out of it - harvested, chopped,
+        // mined, erased by a brush. Serialized with the manager, so a removal survives the
+        // chunk unloading and streaming back in, and survives a save and reload.
+        //
+        // IT LIVES HERE, NOT ON THE CHUNK, because a chunk is the thing that gets thrown
+        // away and rebuilt; a delta kept on one would be lost exactly when it is needed.
+        // Keyed on VEG-13's stable, position-derived ScatterInstance.instanceId rather than
+        // on an array index - an index names a different plant after almost any edit.
+        //
+        // Empty by default and empty for any world nobody has removed anything from, which
+        // is the case the per-instance check short-circuits on, so the scatter path pays
+        // nothing until something is actually removed.
+        [SerializeField, HideInInspector]
+        private ScatterRemovalStore removedInstances = new ScatterRemovalStore();
+
+        /// <summary>
+        /// PERF-2. Instances removed from this world, so they stay removed across a chunk
+        /// reload and a save. UC-T06-06: call <c>Remove(instance.identity)</c> for captured
+        /// keyed placement and <c>Restore(instance.identity)</c> to put it back. The legacy
+        /// integer API remains for unstamped placement; migrate its edits explicitly before
+        /// applying keyed candidates. Ambiguous matches require selecting the intended instance.
+        /// </summary>
+        public ScatterRemovalStore RemovedInstances
+        {
+            get
+            {
+                // A scene saved before this field existed deserializes it as null.
+                if (removedInstances == null) removedInstances = new ScatterRemovalStore();
+                return removedInstances;
+            }
+        }
+
         [Tooltip("Minimum metres between two tree instances. Stops the clumping that " +
                  "a pure density figure produces on its own. With ecology on, crown " +
                  "geometry may widen this but never narrows it.")]
@@ -208,10 +240,12 @@ namespace UniverseCreator.TerrainSystem
 
         [Tooltip("Vegetation rebuilds with the terrain cell it stands on. Off means " +
                  "it is only built when asked for.")]
+        [HideInInspector] // UC-T08-15: retained serialization; accepted graph replacement owns rebuilding, not this unused switch.
         public bool rebuildWithChunks = true;
 
         [Tooltip("Cells whose vegetation may be built at once. Matches the terrain " +
                  "side's concurrency so the two do not compete.")]
+        [HideInInspector] // UC-T08-15: generation scheduler owns concurrency; this field has no execution consumer.
         public int maxConcurrentCells = 2;
 
         // =====================================================================
@@ -283,6 +317,7 @@ namespace UniverseCreator.TerrainSystem
         [Tooltip("Metres of upslope radius used to estimate contributing area for the " +
                  "topographic wetness index. Larger finds broader drainage lines and " +
                  "costs more per sample.")]
+        [HideInInspector] // UC-T08-15: wetness comes from the accepted derivative field; no radius-based solve is installed.
         public float wetnessCatchmentRadiusMetres = 48f;
 
         [Tooltip("Metres of e-folding distance for salt spray inland from a shore. " +
@@ -296,6 +331,7 @@ namespace UniverseCreator.TerrainSystem
 
         [Header("Competition and Canopy")]
 
+        /// <summary>Enables sampled canopy shade, cross-layer exclusion and retained crown deposits during ecology generation; false gives full sunlight and performs no canopy-grid work.</summary>
         [Tooltip("On, taller species shade shorter ones through Beer-Lambert " +
                  "extinction, so a forest gains an understory instead of being one " +
                  "species repeated. Off gives every layer full sun.")]
@@ -304,6 +340,7 @@ namespace UniverseCreator.TerrainSystem
         [Tooltip("Vertical layers resolved per site, tallest first: emergent, canopy, " +
                  "understory, ground cover. Fewer layers is cheaper and flatter.")]
         [Range(1, 4)]
+        [HideInInspector] // UC-T08-15: existing species layers are fixed; this copied count never controlled passes.
         public int canopyLayerPasses = 4;
 
         [Tooltip("Light fraction the ground layer is guaranteed regardless of canopy " +
@@ -315,10 +352,12 @@ namespace UniverseCreator.TerrainSystem
         [Tooltip("On, stand density is capped by Reineke's self-thinning law from mean " +
                  "trunk diameter, so a mature forest cannot read as a plantation. This " +
                  "can only reduce the trees-per-hectare figure above.")]
+        [HideInInspector] // UC-T08-15: no stand-density consumer; retain old saved intent without presenting a nonworking control.
         public bool enableSelfThinning = true;
 
         [Tooltip("On, spacing follows crown radius from trunk diameter, so large trees " +
                  "stand apart and saplings stand close without either being tuned.")]
+        [HideInInspector] // UC-T08-15: spacing is authored by existing scatter nodes and species rules, not this unused switch.
         public bool enableCrownSpacing = true;
 
         // =====================================================================
@@ -334,6 +373,7 @@ namespace UniverseCreator.TerrainSystem
 
         [Tooltip("Parent sites per hectare that seed the dispersal field. Few gives " +
                  "large distinct groves; many approaches an even scatter.")]
+        [HideInInspector] // UC-T08-15: the seeded dispersal owner has no parent-density input.
         public float dispersalSeedsPerHectare = 8f;
 
         [Tooltip("How strongly dispersal biases placement. 0 ignores it; 1 lets it " +
@@ -384,12 +424,45 @@ namespace UniverseCreator.TerrainSystem
         [Tooltip("Degrees. Slope above which avalanche scour is possible. Below about " +
                  "25 the snowpack holds; above about 50 it sheds before it can build.")]
         [Range(0f, 90f)]
+        [HideInInspector] // UC-T08-15: current avalanche field uses its verified slope contract, not this copied threshold.
         public float avalancheMinSlopeDegrees = 28f;
 
         [Tooltip("On, exposure past a species' wind limit dwarfs it rather than " +
                  "removing it, giving the wind-flagged krummholz scrub of a real " +
                  "treeline instead of a hard line with nothing above it.")]
         public bool enableKrummholz = true;
+
+        [Tooltip("0 leaves every plant at its mature size (one age, the synthetic look). " +
+                 "Above 0, each stand gets a spread of ages - many saplings, fewer mature " +
+                 "trees (a reverse-J age structure, as a real forest has) - applied as a size " +
+                 "multiplier so a wood reads as generations, not a single planting. This is the " +
+                 "cheap, single-pass stand-in for Unreal's multi-step growth simulation.")]
+        [Range(0f, 1f)]
+        public float ageSizeVariation = 0f;
+
+        [Tooltip("Size of the youngest seedling as a fraction of its mature size, when Age " +
+                 "Size Variation is on. 0.2 means saplings start at a fifth of full size and " +
+                 "grow toward 1.")]
+        [Range(0.05f, 1f)]
+        public float seedlingSizeFraction = 0.2f;
+
+        [Tooltip("VEG-8 anti-repeat radius, metres. Above 0 (with mixed stands on) a site's species " +
+                 "is biased against whatever was just placed within this radius, so neighbouring " +
+                 "plants vary instead of repeating the same slot. 0 (default) keeps the independent " +
+                 "per-site pick, so existing worlds are unchanged.")]
+        [Min(0f)]
+        public float antiRepeatRadiusM = 0f;
+
+        [Tooltip("How hard a just-placed neighbour's species is penalised at the next site, 0-1.")]
+        [Range(0f, 1f)]
+        public float antiRepeatStrength = 0.6f;
+
+        [Tooltip("Assert bare ground where a named cause removes it - permanent snow, scree " +
+                 "above the slope limit, a saline pan, a scoured channel or crest, a burn scar - " +
+                 "instead of letting vegetation merely fade out. This is what gives a mountaintop " +
+                 "a snowline you can point at rather than a soft thinning. Off (the default) leaves " +
+                 "placement exactly as before.")]
+        public bool assertBareGround = false;
 
         // =====================================================================
         //  SEASON
@@ -419,8 +492,8 @@ namespace UniverseCreator.TerrainSystem
         [Min(0.1f)]
         public float ecologyTickSeconds = 4f;
 
-        [Tooltip("Simulated days the season must move before the standing vegetation is " +
-                 "rebuilt to match it. In days rather than ticks, so the same value " +
+        [Tooltip("UC-T06-09: simulated days between native vegetation colour refreshes; placement stays fixed. " +
+                 "In days rather than ticks, so the same value " +
                  "behaves the same way at any year length.")]
         [Min(0.5f)]
         public float seasonRefreshDays = 5f;
@@ -435,6 +508,19 @@ namespace UniverseCreator.TerrainSystem
                  "and layer. The backstop that keeps a rich envelope from becoming a " +
                  "frame-time cliff on a mid-range phone. -1 removes the ceiling.")]
         public int maxInstancesPerCell = 20000;
+
+        /// <summary>T7: the per-cell ceiling the resolver caps to on a mobile platform,
+        /// so an authored 20000 (or -1 "unlimited") can never OOM the minimum target
+        /// device. Desktop keeps the authored value.</summary>
+        public const int MobileMaxInstancesPerCell = 4000;
+
+        /// <summary>Caps an authored per-cell instance ceiling to the mobile floor:
+        /// -1 (unlimited) becomes the cap, any larger value is clamped down, a smaller
+        /// one is kept. Pure so the mobile guard is unit-testable off-device.</summary>
+        public static int MobileCappedInstancesPerCell(int authored)
+        {
+            return authored < 0 ? MobileMaxInstancesPerCell : Mathf.Min(authored, MobileMaxInstancesPerCell);
+        }
 
         [Tooltip("Metres beyond which vegetation stops casting shadows. The highest " +
                  "value dial on this component for mobile: a shadow caster is drawn " +
@@ -472,19 +558,32 @@ namespace UniverseCreator.TerrainSystem
         [HideInInspector]
         public bool hasAppliedPreset;
 
+        // The Apply itself, the dial table it writes, the checksum and the
+        // "(modified)" test all live together in the Resolve partial of this same
+        // class (UCVegetationSystemManager.Resolve.cs, "DEVICE PRESETS (V-33)"):
+        // DialsFor, ApplyQualityPreset, PresetDialChecksum, PresetModified and
+        // MatchesPreset. They are deliberately NOT repeated here.
+        //
+        // DEF-5 note, kept as a warning rather than deleted. A second copy of that
+        // whole mechanism was written here, on the strength of a grep of THIS FILE
+        // that found qualityPreset with no Apply anywhere near it. The class is
+        // PARTIAL, so "no Apply in this file" proved nothing. The compiler caught it
+        // only because one of the five names happened to collide; the other four
+        // would have compiled. And the duplicate wrote a DIFFERENT set of dials from
+        // the set PresetDialChecksum hashes, so "(modified)" would have answered for
+        // the wrong fields from the first time either one ran. Grep the TYPE, not the
+        // file, before concluding a member does not exist.
+
         // =====================================================================
         //  HIERARCHY
         // =====================================================================
 
         [Header("Hierarchy")]
 
-        [Tooltip("On, scattered props are parented under this component instead of the " +
-                 "terrain cell they stand on. THIS DISABLES PER-CHUNK RECYCLING: a cell " +
-                 "that streams out parks by deactivating itself, and props parented to " +
-                 "the cell go quiet with it - props parented here do not, so they keep " +
-                 "drawing and colliding while their ground is unloaded. Off is the " +
-                 "shipped behaviour and the right answer for a streaming world; turn " +
-                 "this on only for a small fixed world where every cell is always live.")]
+        /// <summary>UC-T06-12: selects the generated objects' hierarchy parent; exact region parking/retirement applies to either parent.</summary>
+        [Tooltip("Parent scattered props under this component instead of their terrain cell. " +
+                 "Each prop keeps its exact world/region ownership: unloading still hides its rendering and collision, " +
+                 "and recycling releases it. Off retains the per-terrain hierarchy.")]
         public bool parentUnderVegetationSystem = false;
 
         // =====================================================================
@@ -496,21 +595,25 @@ namespace UniverseCreator.TerrainSystem
         [Tooltip("On, the scene view shades the ground by the suitability of the " +
                  "species selected below, which is how an author sees why a species " +
                  "is absent rather than guessing at it.")]
+        [HideInInspector] // UC-T08-15: no scene-overlay consumer; actual density/rejection diagnostics remain in the inspector.
         public bool debugDrawSuitability = false;
 
         [Tooltip("Index into the species library of the species the suitability " +
                  "overlay draws. -1 draws the winning species at each site instead.")]
+        [HideInInspector]
         public int debugSpeciesIndex = -1;
 
         [Tooltip("On, the overlay reports which single factor is limiting each site " +
                  "rather than the combined score. This answers the only question an " +
                  "author actually has, which is what is stopping it growing here.")]
+        [HideInInspector]
         public bool debugShowLimitingFactor = false;
 
         /// <summary>The world this vegetation belongs to, or null when loose in a scene.</summary>
+        /// <remarks>UC-T06-12/18: includes inactive/staged ancestors so parking and authoring retain the same explicit owner.</remarks>
         public UniverseCreatorObject World
         {
-            get { return GetComponentInParent<UniverseCreatorObject>(); }
+            get { return GetComponentInParent<UniverseCreatorObject>(true); }
         }
 
         private void OnValidate()
@@ -579,6 +682,7 @@ namespace UniverseCreator.TerrainSystem
             // would leave the scatter pass building from the number the author just
             // corrected.
             MarkSettingsDirty();
+            MarkAppearanceDirty(); // UC-T06-09: inspector appearance changes reach existing consumers without graph execution.
 
             // The four LOD figures are only inert until something writes them
             // through to the one place the Terrain reads. Doing it here means an

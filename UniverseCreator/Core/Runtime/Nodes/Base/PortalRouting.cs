@@ -53,14 +53,26 @@ namespace UniverseCreator.Nodes
         string PortalChannel { get; }
     }
 
+    /// <summary>
+    /// UC-O01 / UC-A02: exposes a receiver's wireless dependency to graph hashing.
+    /// Execution and hashing must resolve the same sender from a stable graph revision.
+    /// </summary>
+    public interface IPortalIn : IPortalTyped
+    {
+        /// <summary>Resolves the first enabled sender of this receiver's family and channel.</summary>
+        /// <param name="graph">Graph to inspect without mutation; null yields no sender.</param>
+        /// <returns>The selected sender, or null when the channel has no enabled partner.</returns>
+        Generator ResolveSender(Graph graph);
+    }
+
     public static class PortalRouting
     {
         /// <summary>
-        /// Forward a pulled product, deep-copied where the product is mutable so a
-        /// downstream node cannot write back through the portal into the source
-        /// branch (the copy-on-read rule every node in the graph already follows).
-        /// Immutable / value products pass straight through.
+        /// UC-T01-12: copies editable field/descriptor products across a portal; native textures remain borrowed.
         /// </summary>
+        /// <param name="product">Published input, or null. Unknown plugin products remain borrowed and read-only.</param>
+        /// <returns>Independent mutable metadata/field, or the original value/unknown product; null remains null.</returns>
+        /// <remarks>Surface baked matrices stay shared read-only; a writer copies them explicitly rather than on every feature hop.</remarks>
         public static object CopyProduct(object product)
         {
             if (product == null) return null;
@@ -82,11 +94,14 @@ namespace UniverseCreator.Nodes
             UVTransform uv = product as UVTransform;
             if (uv != null) return uv.Copy();
 
-            // Splat and Gradient are aggregates without a Copy(); a portal only
-            // relays them, and the layer nodes that consume them already copy their
-            // upstream before mutating, so a shared reference here is safe. Color,
-            // float and TextureRef are value / read-only currencies - the sampling
-            // intent on a TextureRef travels WITH it and is never mutated downstream.
+            SplatProduct splat = product as SplatProduct;
+            if (splat != null) return splat.Copy();
+            GradientProduct gradient = product as GradientProduct;
+            if (gradient != null) return gradient.Copy();
+            TextureRef texture = product as TextureRef;
+            if (texture != null) return texture.Copy();
+
+            // UC-T01-12: value products are immutable; unknown plugin products retain the borrowed-input contract.
             return product;
         }
 
@@ -111,6 +126,8 @@ namespace UniverseCreator.Nodes
                 case PortType.UV:       return new UVTransform();
                 case PortType.Color:    return (object)Color.white;
                 case PortType.Scalar:   return (object)0f;
+                case PortType.Image:    return null; // UC-T07-02: missing pixels remain missing; never fabricate a dimensionless image.
+                case PortType.Vector:   return (object)Vector4.zero; // UC-T07-03: a value parameter has no native lifetime.
                 default:                return tile != null ? tile.CreateMatrix() : null;
             }
         }
@@ -166,15 +183,34 @@ namespace UniverseCreator.Nodes
         public static PortType ResolveChannelType<TOut>(Graph graph, string channel, PortType fallback)
             where TOut : Generator, IPortalOut
         {
-            if (object.ReferenceEquals(graph, null) || string.IsNullOrEmpty(channel)) return fallback;
+            // UC-O01 / UC-A02: share sender precedence with generation and cache dependencies.
+            TOut sender = FindSender<TOut>(graph, channel);
+            return sender != null ? ResolveSourceType(graph, sender, 0, fallback) : fallback;
+        }
 
+        /// <summary>
+        /// UC-O01 / UC-A02: finds the first enabled sender in graph-list order without
+        /// allocating or touching Unity native state. Call against a stable graph revision.
+        /// </summary>
+        /// <typeparam name="TOut">Sender family; ordinary and texture channels stay independent.</typeparam>
+        /// <param name="graph">Graph to inspect; null or absent nodes yield null.</param>
+        /// <param name="channel">Case-sensitive channel name; null/empty has no partner.</param>
+        /// <returns>The first enabled matching sender, or null if none exists.</returns>
+        public static TOut FindSender<TOut>(Graph graph, string channel)
+            where TOut : Generator, IPortalOut
+        {
+            if (object.ReferenceEquals(graph, null) || graph.nodes == null || string.IsNullOrEmpty(channel))
+                return null;
+
+            // UC-T01-08: preserve family/order selection while avoiding a full graph scan on every pull.
+            if (graph.compiledPlan != null) return graph.compiledPlan.FindSender<TOut>(channel);
             foreach (Generator node in graph.nodes)
             {
                 TOut sender = node as TOut;
                 if (sender != null && !sender.disabled && sender.PortalChannel == channel)
-                    return ResolveSourceType(graph, sender, 0, fallback);
+                    return sender;
             }
-            return fallback;
+            return null;
         }
     }
 }

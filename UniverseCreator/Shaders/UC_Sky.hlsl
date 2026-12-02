@@ -15,6 +15,8 @@
 #define UC_SKY_INCLUDED
 
 TEXTURE2D(_SkyLUT);      SAMPLER(sampler_SkyLUT);
+TEXTURE2D(_UCPreviousSkyLUT); SAMPLER(sampler_UCPreviousSkyLUT);
+float _UCSkyBlend;
 float  _SkyExposure;     // table scale; 0 with no controller present
 float4 _UCSunDir;        // xyz = normalised world direction toward the sun
 
@@ -39,7 +41,16 @@ float2 UCSkyUV(float3 dir, float3 sunDir)
 float3 UCSampleSkyRadiance(float3 dir)
 {
     float2 uv = UCSkyUV(normalize(dir), _UCSunDir.xyz);
-    return SAMPLE_TEXTURE2D_LOD(_SkyLUT, sampler_SkyLUT, uv, 0).rgb * max(_SkyExposure, 0.0);
+    // UC-T08-14: the texture-wide exponent keeps physical daylight finite in a 4 KB half-float LUT; decode before applying the shared exposure.
+    float4 sky = SAMPLE_TEXTURE2D_LOD(_SkyLUT, sampler_SkyLUT, uv, 0);
+    float3 radiance = sky.rgb * exp2(sky.a);
+    // UC Scene/Play: decode both storage exponents before interpolating physical light. Sky and reflections share this read.
+    if (_UCSkyBlend < 1.0)
+    {
+        float4 previous = SAMPLE_TEXTURE2D_LOD(_UCPreviousSkyLUT, sampler_UCPreviousSkyLUT, uv, 0);
+        radiance = lerp(previous.rgb * exp2(previous.a), radiance, saturate(_UCSkyBlend));
+    }
+    return radiance * max(_SkyExposure, 0.0);
 }
 
 #endif // UC_SKY_INCLUDED

@@ -16,6 +16,8 @@
 //    - Pure library/manager checks, answerable with no build at all: a null
 //      prefab, a contradictory envelope, a fade length of zero. These are the
 //      common case and they run every repaint against the serialized data.
+//      The collision-shape checks (VEG-LEAF1) are in this group: they read the
+//      prototype prefab's collider components and never touch the asset.
 //
 //    - The graph-output check, which CANNOT be answered before a build, because
 //      the moisture/biome/water/derivative products are filled by a bake and not
@@ -44,7 +46,7 @@ namespace UniverseCreator.Editor.Inspectors
     /// reads the manager and its world every repaint, so a fix shows up the moment
     /// the field changes rather than after a re-select.
     /// </summary>
-    public static class UCVegetationValidation
+    public static partial class UCVegetationValidation // UC-T06-13: explicit prototype inspection shares this existing inspector owner.
     {
         private enum Severity { Info, Warning, Error }
 
@@ -90,6 +92,8 @@ namespace UniverseCreator.Editor.Inspectors
             bool next = UCInspectorUI.Section(open, heading, accent);
             if (next != open) EditorPrefs.SetBool(FoldKey, next);
             if (!next) return;
+
+            DrawPrototypeTools(v.World); // UC-T06-13: mesh/material inspection and reference creation run only on explicit clicks.
 
             if (defects.Count == 0)
             {
@@ -198,6 +202,7 @@ namespace UniverseCreator.Editor.Inspectors
                     defects.Add(NullPrefab(who));
 
                 CheckEnvelope(who, def.eco, worldHeightM, worldWarmestMonthC, defects);
+                CheckFoliageCollision(who, def.prefab, true, defects);
             }
         }
 
@@ -215,6 +220,11 @@ namespace UniverseCreator.Editor.Inspectors
                     defects.Add(NullPrefab(who));
 
                 CheckEnvelope(who, def.eco, worldHeightM, worldWarmestMonthC, defects);
+
+                // A shrub's trigger is built by UCShrubInstance on the ROOT, reusing a root
+                // capsule if the prefab ships one. A collider on a CHILD is never touched, so
+                // foliage collision authored there survives the build exactly as authored.
+                CheckFoliageCollision(who, def.prefab, false, defects);
             }
         }
 
@@ -238,6 +248,7 @@ namespace UniverseCreator.Editor.Inspectors
                         Severity.Warning));
 
                 CheckEnvelope(who, def.eco, worldHeightM, worldWarmestMonthC, defects);
+                CheckInertDetailCollision(who, def.prefabMesh, defects);
             }
         }
 
@@ -255,7 +266,223 @@ namespace UniverseCreator.Editor.Inspectors
                     defects.Add(NullPrefab(who));
 
                 CheckEnvelope(who, def.eco, worldHeightM, worldWarmestMonthC, defects);
+                CheckFoliageCollision(who, def.prefab, false, defects);
             }
+        }
+
+        // =====================================================================
+        //  COLLISION SHAPE  (VEG-LEAF1)
+        // =====================================================================
+        //
+        //  WHAT A TREE'S COLLISION SHOULD BE
+        //  ---------------------------------
+        //  A real tree stops a body at its trunk and at its big limbs. It does not
+        //  stop one at a leaf. Unreal/SpeedTree authors this as a handful of
+        //  primitive capsules and spheres on the trunk and the main branches, and
+        //  the leaf cards carry no collision at all - so a character brushes
+        //  through the canopy and is stopped dead only by the wood.
+        //
+        //  A mesh collider over tree geometry is the opposite of that: every leaf
+        //  triangle in the mesh becomes collision, so the canopy is a solid wall
+        //  with leaf-shaped holes in it, and the cost is the whole mesh rather than
+        //  three primitives. That is the single thing this check is looking for.
+        //
+        //  WHY IT ONLY REPORTS
+        //  -------------------
+        //  The prefab is the buyer's content. Stripping a collider here would
+        //  rewrite an asset the author may have authored deliberately (a mesh
+        //  collider on a hollow log is correct), and a validation panel that edits
+        //  assets on repaint is a different and much worse bug than the one it
+        //  fixes. So every finding is a row: named, actionable, and the author's
+        //  decision. The build-time counterpart is ColliderPolicy, which decides
+        //  WHETHER collision is kept at all - grass None, shrub Trigger, tree
+        //  Solid - and already strips colliders on the spawned INSTANCE when the
+        //  policy says None (ScatterApplier.StripColliders).
+        //
+        //  NAME-FREE BY CONSTRUCTION: nothing here looks at an object's name, a
+        //  path, or a material name to decide what is a leaf. It reads collider
+        //  TYPES and counts, which mean the same thing in any content set.
+
+        /// <summary>
+        /// What is wrong with one vegetation prefab's collision. Flags rather than a
+        /// single verdict, because the caller decides which of them matter for its
+        /// channel - "no collision" is a defect on a tree and the normal case on a
+        /// shrub, whose trigger UC builds itself.
+        /// </summary>
+        [System.Flags]
+        public enum FoliageCollisionIssue
+        {
+            None = 0,
+            /// <summary>A mesh collider lacks an explicit structural-part category and may collide foliage.</summary>
+            MeshCollider = 1 << 0,
+            /// <summary>Worse: a non-convex one, i.e. per-triangle against leaf cards.</summary>
+            ConcaveMeshCollider = 1 << 1,
+            /// <summary>Nothing stops a body anywhere on the prefab.</summary>
+            NoCollision = 1 << 2,
+            /// <summary>More colliders than a trunk and its limbs need.</summary>
+            TooMany = 1 << 3,
+            /// <summary>UC-T06-08: an explicitly visual/excluded part still has an authored collider.</summary>
+            NonCollidingPart = 1 << 4,
+            /// <summary>UC-T06-08: an authored part category is outside the supported enum.</summary>
+            UnknownPart = 1 << 5
+        }
+
+        /// <summary>
+        /// A trunk plus its main limbs. Past this, the extra shapes are usually on
+        /// foliage. Deliberately generous: a well-authored tree with buttress roots
+        /// and three big branches must not trip it.
+        /// </summary>
+        public const int TrunkColliderBudget = 8;
+
+        /// <summary>
+        /// Reads one prefab's collision. PURE AND PREFAB-SAFE: it only gets
+        /// components and never instantiates, moves, adds or destroys anything, so
+        /// it is legal against a prefab asset from a repaint. Counts include
+        /// inactive children, because an inactive collider still ships and an
+        /// author who enables that branch at runtime gets the collision back.
+        /// UC-T06-08: explicit trunk/major-branch/rock markers distinguish structural mesh
+        /// shapes from unclassified foliage; counts still include every real collider.
+        /// </summary>
+        /// <param name="prefab">Borrowed prefab root, including inactive children; null returns no issues and zero counts.</param>
+        /// <param name="total">Output count of all authored collider components.</param>
+        /// <param name="meshColliders">Output count of mesh collider components, including structural parts.</param>
+        /// <param name="concaveMeshColliders">Output count of nonconvex mesh colliders.</param>
+        /// <returns>Combined collision-authoring issues; the prefab is never modified.</returns>
+        public static FoliageCollisionIssue InspectFoliageCollision(
+            GameObject prefab, out int total, out int meshColliders, out int concaveMeshColliders)
+        {
+            total = 0;
+            meshColliders = 0;
+            concaveMeshColliders = 0;
+            int unclassifiedMesh = 0;
+            FoliageCollisionIssue issues = FoliageCollisionIssue.None;
+
+            // A null prefab already has its own row; saying it has no collision too
+            // would be two rows for one fault.
+            if (prefab == null) return FoliageCollisionIssue.None;
+
+            Collider[] cols = prefab.GetComponentsInChildren<Collider>(true);
+            if (cols != null)
+            {
+                for (int i = 0; i < cols.Length; i++)
+                {
+                    Collider c = cols[i];
+                    if (c == null) continue;
+
+                    total++;
+                    // UC-T06-08: inspect explicit component data, never object/material names or guessed geometry.
+                    var category = UCScatterColliderPart.Read(c, prefab.transform);
+                    if ((int)category < 0 || (int)category > (int)ScatterCollisionCategory.None) issues |= FoliageCollisionIssue.UnknownPart;
+                    if (UCScatterColliderPart.IsNonColliding(category)) issues |= FoliageCollisionIssue.NonCollidingPart;
+
+                    MeshCollider mc = c as MeshCollider;
+                    if (mc == null) continue;
+
+                    meshColliders++;
+                    if (category != ScatterCollisionCategory.Trunk && category != ScatterCollisionCategory.MajorBranch && category != ScatterCollisionCategory.Rock)
+                        unclassifiedMesh++;
+                    if (!mc.convex) concaveMeshColliders++;
+                }
+            }
+
+            if (total == 0) issues |= FoliageCollisionIssue.NoCollision;
+            if (unclassifiedMesh > 0) issues |= FoliageCollisionIssue.MeshCollider;
+            if (concaveMeshColliders > 0) issues |= FoliageCollisionIssue.ConcaveMeshCollider;
+            if (total > TrunkColliderBudget) issues |= FoliageCollisionIssue.TooMany;
+
+            return issues;
+        }
+
+        /// <summary>
+        /// The rows for one prefab's collision. <paramref name="wantsTrunkCollision"/>
+        /// is true only where the channel's collision comes from the prefab and
+        /// nowhere else - a tree. A shrub's trigger is built by UCShrubInstance, so
+        /// an empty shrub prefab is correct and must stay silent.
+        /// </summary>
+        private static void CheckFoliageCollision(string who, GameObject prefab,
+                                                  bool wantsTrunkCollision, List<Defect> defects)
+        {
+            int total, mesh, concave;
+            FoliageCollisionIssue issues =
+                InspectFoliageCollision(prefab, out total, out mesh, out concave);
+
+            if (issues == FoliageCollisionIssue.None) return;
+
+            // UC-T06-08: native tree prototypes are borrowed; their forbidden authored shapes must be corrected explicitly.
+            if ((issues & (FoliageCollisionIssue.NonCollidingPart | FoliageCollisionIssue.UnknownPart)) != 0)
+                defects.Add(new Defect(who + " has collision on an explicitly visual/excluded or unsupported part. " +
+                    "Remove leaf/grass colliders from the authored tree prefab; keep marked trunk/major-branch shapes. " +
+                    "Native tree registration rejects this content without changing the source asset.", Severity.Warning));
+            if ((issues & FoliageCollisionIssue.ConcaveMeshCollider) != 0 && (issues & FoliageCollisionIssue.MeshCollider) == 0)
+                defects.Add(new Defect(who + " uses non-convex structural mesh collision. Use a small capsule/box or a validated convex shape " +
+                    "for trunks and major branches; the part marker identifies purpose and does not reduce physics cost.", Severity.Warning));
+
+            if ((issues & FoliageCollisionIssue.MeshCollider) != 0)
+            {
+                bool bad = (issues & FoliageCollisionIssue.ConcaveMeshCollider) != 0;
+
+                defects.Add(new Defect(
+                    who + " has " + mesh + " mesh collider" + (mesh == 1 ? "" : "s") +
+                    " on its prefab. A mesh collider over plant geometry makes the LEAF " +
+                    "CARDS solid along with the wood: every leaf triangle becomes collision, " +
+                    "so a body is stopped in mid-air at the canopy edge and the per-plant " +
+                    "cost is the whole mesh instead of a few primitives. " +
+                    (bad
+                        ? concave + " of them " + (concave == 1 ? "is" : "are") + " not convex, " +
+                          "which is per-triangle collision against leaf cards - the most " +
+                          "expensive shape there is, on the part of the plant that should " +
+                          "carry none. "
+                        : "") +
+                    "Collide the trunk and the main branches with capsules or boxes and leave " +
+                    "the foliage with no collider at all.",
+                    Severity.Warning));
+            }
+
+            if ((issues & FoliageCollisionIssue.TooMany) != 0)
+                defects.Add(new Defect(
+                    who + " carries " + total + " colliders. A trunk and its main limbs need " +
+                    "only a few (" + TrunkColliderBudget + " is the budget here), so this many " +
+                    "usually means the foliage is being collided as well. Check that none of " +
+                    "them sits on a leaf card.",
+                    Severity.Info));
+
+            if (wantsTrunkCollision && (issues & FoliageCollisionIssue.NoCollision) != 0)
+                defects.Add(new Defect(
+                    who + " has no collider anywhere on its prefab, so nothing stops a body at " +
+                    "the trunk - a character walks straight through the tree. A terrain tree " +
+                    "takes its collision from the prefab (Universe Creator attaches none of its " +
+                    "own), so the shape has to be authored there.",
+                    Severity.Info));
+        }
+
+        /// <summary>
+        /// A terrain detail is drawn, never instantiated, so a collider on its mesh
+        /// is never created by anything. Reported because an author who put one there
+        /// believes their grass is solid, and it is not - the parting a player feels
+        /// walking through a meadow is entirely in the vertex shader.
+        /// </summary>
+        private static void CheckInertDetailCollision(string who, GameObject prefabMesh,
+                                                      List<Defect> defects)
+        {
+            if (prefabMesh == null) return;
+
+            Collider[] cols = prefabMesh.GetComponentsInChildren<Collider>(true);
+            if (cols == null) return;
+
+            int count = 0;
+            for (int i = 0; i < cols.Length; i++) if (cols[i] != null) count++;
+            if (count == 0) return;
+
+            defects.Add(new Defect(
+                who + " is a terrain detail whose mesh carries " + count + " collider" +
+                (count == 1 ? "" : "s") + ". Details are drawn by the terrain and never " +
+                "instantiated as GameObjects, so " + (count == 1 ? "it is" : "they are") +
+                " never created and " + (count == 1 ? "does" : "do") + " nothing. Grass is " +
+                "meant to have no collision - a walker parts it in the vertex shader, which " +
+                "is why a million blades cost nothing. Remove " +
+                (count == 1 ? "it" : "them") + " from the mesh, or make this species a shrub " +
+                "if it really has to be walked into.",
+                Severity.Info));
         }
 
         // =====================================================================
@@ -276,6 +503,11 @@ namespace UniverseCreator.Editor.Inspectors
             // A disabled species is off on purpose; a contradiction inside it is not
             // costing anyone a build, so stay quiet about it.
             if (!eco.enabled) return;
+
+            // UC-T06-04: use the production boundary rule so nonfinite authoring explains an empty bake.
+            if (!SpeciesSuitability.HasValidHabitatParameters(eco))
+                defects.Add(new Defect(who + ": habitat contains nonfinite values, negative tolerance widths or inverted active bounds. " +
+                    "The runtime rejects this species until its habitat settings are valid.", Severity.Error));
 
             // Lethal band inverted. SpeciesSuitability rejects below min and above
             // max, so min above max rejects everything in between - which is

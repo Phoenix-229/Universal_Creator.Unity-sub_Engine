@@ -41,6 +41,45 @@ using UnityEngine;
 namespace UniverseCreator.Ecology
 {
     /// <summary>
+    /// VEG-1 cross-layer occupancy policy: how a species treats the CROWN FOOTPRINT a higher
+    /// layer has already deposited into the chunk canopy grid. This is a GEOMETRIC rule, distinct
+    /// from the soft shade-tolerance scoring (which only biases suitability by light): it decides
+    /// whether a big tree physically CARVES SPACE out of the layers beneath it.
+    /// </summary>
+    public enum MicrositeExclusion
+    {
+        /// <summary>Ignore crowns overhead - grass and groundcover may overlap freely (the default).</summary>
+        DontExclude = 0,
+
+        /// <summary>Thin under a crown in proportion to how dense the leaf area overhead is.</summary>
+        Thin = 1,
+
+        /// <summary>Deny placement outright wherever a crown's footprint is overhead (hard carve).</summary>
+        Deny = 2
+    }
+
+    /// <summary>
+    /// Task 39.5: one soft preference over a named TerrainLayer on the accepted terrain.
+    /// The layer is matched by its asset name, which survives chunk streaming and Unity slot
+    /// reordering; the affinity scales this species' relative chance as the local weights blend.
+    /// </summary>
+    [System.Serializable]
+    public struct SurfacePreference
+    {
+        [Tooltip("Exact TerrainLayer asset name on the accepted terrain. Matched by name, never by slot.")]
+        public string layerName;
+
+        [Tooltip("0-1 relative chance on ground fully covered by this layer. Preferences blend with the " +
+                 "local weights, so a boundary halves the chance rather than switching species on a line.")]
+        [Range(0f, 1f)]
+        public float affinity;
+
+        [Tooltip("When ticked, a missing or ambiguous layer skips this species and reports it instead of " +
+                 "silently placing it without the authored surface rule.")]
+        public bool required;
+    }
+
+    /// <summary>
     /// The authored ecological envelope of one species. Read by SpeciesSuitability
     /// to score a site; filled from an archetype by SpeciesPresets.
     /// </summary>
@@ -100,6 +139,12 @@ namespace UniverseCreator.Ecology
                  "mean falls below about 6.4 degC. This is why a real mountain goes bare at an " +
                  "altitude instead of thinning out. Set 0 or below to disable. (L-22)")]
         public float warmestMonthMinC = 6.4f;
+
+        [Tooltip("Trees only. When off, the treeline above is a hard contour line. When on, it " +
+                 "becomes the krummholz band (V-25): tree presence ramps across the warmest-month " +
+                 "band so the line follows the ground and frays, instead of running round the " +
+                 "mountain at a constant height. Shrubs survive above it regardless. (L-22)")]
+        public bool treelineSoftening = false;
 
         [Tooltip("0-1 share of the year that must be frost free. Above 0 this gates evergreen " +
                  "broadleaf and palms out of frost climates. (L-26)")]
@@ -288,6 +333,13 @@ namespace UniverseCreator.Ecology
         [Min(0f)]
         public float allelopathyRadiusM = 0f;
 
+        [Tooltip("VEG-1 cross-layer occupancy: how this species treats a crown's footprint already " +
+                 "placed overhead. DontExclude (default) ignores it - grass may grow under a tree; " +
+                 "Thin reduces density under dense canopy; Deny carves a hard hole under the crown. " +
+                 "Geometric, on top of the shade-tolerance scoring, so a big tree can reserve the " +
+                 "ground beneath it.")]
+        public MicrositeExclusion micrositeExclusion = MicrositeExclusion.DontExclude;
+
         // =====================================================================
         //  G - Structure and allometry        L-18, L-19, L-20
         // =====================================================================
@@ -434,6 +486,12 @@ namespace UniverseCreator.Ecology
         [Min(0f)]
         public float shadowCastDistanceM = 60f;
 
+        [Tooltip("m beyond which this prototype is not drawn at all (per-type cull / view " +
+                 "distance). -1 never culls, which is the default so existing worlds are " +
+                 "unchanged; a small rock or clutter prop can be set to vanish close in, a " +
+                 "landmark tree kept to the far distance.")]
+        public float cullDistanceM = -1f;
+
         [Tooltip("Per-species ceiling on instances in one chunk, under the library's chunk " +
                  "budget. -1 uses the library budget.")]
         public int maxPerChunk = -1;
@@ -470,6 +528,11 @@ namespace UniverseCreator.Ecology
                  "several but is commoner in one. Indexed by biome; a missing or short array " +
                  "reads as 1. Multiplies the mask, so a weight cannot readmit a vetoed biome.")]
         public float[] perBiomeWeight;
+
+        [Tooltip("Task 39.5: optional soft preferences over the accepted terrain's named layers. " +
+                 "Each entry scales this species' relative chance by that layer's local weight; " +
+                 "left empty, the species ignores the painted surface entirely (legacy behaviour).")]
+        public SurfacePreference[] surfacePreferences;
 
         // =====================================================================
         //  Provenance - inspector bookkeeping, not ecology
@@ -603,6 +666,19 @@ namespace UniverseCreator.Ecology
             if (globalBudgetM <= 0f) return 0f;
             if (shadowCastDistanceM <= 0f) return 0f;
             return Mathf.Min(shadowCastDistanceM, globalBudgetM);
+        }
+
+        /// <summary>
+        /// m beyond which this prototype's instanced draw is skipped entirely. -1 (the
+        /// default) never culls, so a world that sets nothing keeps every instance drawn to
+        /// the horizon exactly as before. A positive value is the per-type view distance the
+        /// GPU instancing manager tests each batch against (§4O item 5), the mirror of the
+        /// shadow-distance test beside it: cheap clutter can vanish close in while a landmark
+        /// stays to the far distance.
+        /// </summary>
+        public float ResolveCullDistanceM()
+        {
+            return cullDistanceM > 0f ? cullDistanceM : -1f;
         }
 
         /// <summary>

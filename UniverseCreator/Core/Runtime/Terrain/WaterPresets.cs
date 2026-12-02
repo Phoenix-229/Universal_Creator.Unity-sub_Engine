@@ -32,6 +32,9 @@ namespace UniverseCreator.TerrainSystem
         // whose kind is already locked by SetKindOnce. Per-body geometry - a lake's
         // outline, a river's course, the world position - is the caller's to set
         // afterwards; this only writes what every body of the kind shares.
+        /// <summary>Applies kind defaults to a newly created body, including a downwarped lake basin; loading existing bodies never calls this preset.</summary>
+        /// <param name="body">New body whose kind has been assigned; null is a no-op. The caller supplies its position and outline.</param>
+        /// <remarks>Manual creation and hydrology share these defaults; hydrology then supplies its measured formation selection.</remarks>
         public static void ApplyDefaults(UCWaterBody body)
         {
             if (body == null) return;
@@ -85,6 +88,8 @@ namespace UniverseCreator.TerrainSystem
 
         private static void ApplyLake(UCWaterBody body)
         {
+            body.lakeFormation = LakeFormation.Tectonic; // UC-T08-15: newly authored lakes start with a broad downwarped basin; legacy assets retain zero.
+            body.lakeSedimentation = 0;
             body.sizeMetres = new Vector2(240f, 180f);
             body.meshResolution = 64;
             body.currentMetresPerSecond = new Vector2(0.04f, 0.02f);
@@ -113,10 +118,8 @@ namespace UniverseCreator.TerrainSystem
             body.water.causticsEnabled = false;
         }
 
-        // River procedural tech has been torn out (channel dig / trench / course
-        // solver). WaterBodyKind.River survives as an inert kind, so this preset now
-        // writes only the appearance + flow defaults that still exist on UCWaterBody -
-        // no channel width/segments/spacing/depth, which were removed with the dig.
+        // UC-T08-15: course geometry is authored by the caller and solved by the existing river owners.
+        // This shared preset supplies appearance and hydraulic defaults without replacing an authored course.
         private static void ApplyRiver(UCWaterBody body)
         {
             body.sizeMetres = new Vector2(300f, 300f);

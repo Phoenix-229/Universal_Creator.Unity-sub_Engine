@@ -192,6 +192,18 @@ Edge:hover {
     color: #bcbcbc;
 }
 
+/* UC biome repair: rule fields keep both the complete label and an editable value;
+   footer/foldout labels must not inherit the broad parameter-label minimum. */
+.uc-biome-rules { min-width: 330px; }
+.uc-biome-rules Label { min-width: 0; }
+.uc-biome-rule .unity-base-field__label {
+    min-width: 128px;
+    width: 128px;
+    flex-shrink: 0;
+}
+.uc-biome-rule .unity-base-field__input { min-width: 64px; flex-grow: 1; }
+.uc-biome-rules Button { min-width: 50px; }
+
 /* A Vector2Field is a composite: its "X" and "Y" axis fields are themselves
    fields with their own Labels, so the 82px min-width above lands on them too.
    In a narrow node the main label plus two 82px axis labels leave no room, and

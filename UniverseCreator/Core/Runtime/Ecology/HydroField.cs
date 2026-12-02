@@ -63,9 +63,10 @@ namespace UniverseCreator.Ecology
         private readonly byte[]  kind;       // 0 none, 1 ocean, 2 lake
         private readonly float[] flow01;     // 0..1 bed-flow / scour proxy, null when no flow solve
         private readonly bool    hasAnyWater;
+        private readonly TerrainSystem.GenerationRunId committedRun; // UC-T03-09: a derived field never reads a foreign or older channel revision.
 
         /// <summary>False when the whole world is dry: callers then skip the water branch.</summary>
-        public bool HasAnyWater { get { return hasAnyWater; } }
+        public bool HasAnyWater { get { return hasAnyWater || TerrainSystem.RiverChannelRegistry.HasCommittedChannels(committedRun); } }
 
         private HydroField(WorldDrainage solve, float[] distAnyM, float[] distSaltM,
                            float[] surfaceY, byte[] kind, float[] flow01, bool hasAnyWater)
@@ -93,6 +94,44 @@ namespace UniverseCreator.Ecology
             // GetValue may run the factory more than once under contention, but the
             // derivation is pure and one result is stored - the loser's is identical.
             return Cache.GetValue(solve, key => Derive(key, seaLevelY));
+        }
+
+        /// <summary>UC-T03-09: attaches exact accepted river context to the existing drainage-derived ocean/lake field.</summary>
+        /// <param name="solve">Captured whole-world drainage solve; null/unusable returns null.</param>
+        /// <param name="seaLevelY">Finite sea level in world metres, as for the original overload.</param>
+        /// <param name="run">Owning captured world/revision; unassigned returns the original field. Pending or withdrawn channels are absent.</param>
+        /// <returns>A small immutable wrapper sharing existing ocean/lake arrays; river samples use the matching accepted commit.</returns>
+        public static HydroField For(WorldDrainage solve, float seaLevelY, TerrainSystem.GenerationRunId run)
+        {
+            HydroField basis = For(solve, seaLevelY);
+            return basis == null || !run.IsAssigned ? basis : new HydroField(basis, run);
+        }
+
+        private HydroField(HydroField basis, TerrainSystem.GenerationRunId run)
+            : this(basis.wd, basis.distAnyM, basis.distSaltM, basis.surfaceY, basis.kind, basis.flow01, basis.hasAnyWater)
+        { committedRun = run; }
+
+        /// <summary>UC-T03-09: reads accepted river kind/bed/surface/bank distance/reach identity from the same provider used by scene water.</summary>
+        /// <param name="worldX">Finite world X in metres.</param>
+        /// <param name="worldZ">Finite world Z in metres.</param>
+        /// <param name="sample">Exact matching accepted river profile, or default on absence.</param>
+        /// <returns>True for a nearby reconciled profile within the bounded station search; bank sign determines containment.</returns>
+        public bool TryRiverContext(float worldX, float worldZ, out TerrainSystem.RiverChannelSample sample)
+        {
+            return TerrainSystem.RiverChannelRegistry.TrySampleCommitted(committedRun.WorldId, worldX, worldZ,
+                Mathf.Max(wd.height.worldSize.x, wd.height.worldSize.z), committedRun.Revision, out sample, out _);
+        }
+
+        /// <summary>UC-T03-10: samples this field's exact accepted terrain revision without another drainage solve.</summary>
+        /// <param name="worldX">Finite world X in metres.</param>
+        /// <param name="worldZ">Finite world Z in metres.</param>
+        /// <param name="heightMetres">Final world height in metres, or zero when pending, unloaded, outside coverage or a hole.</param>
+        /// <returns>True only for matching accepted ground; unowned fields retain their original drainage-only behavior.</returns>
+        public bool TryAcceptedGround(float worldX, float worldZ, out float heightMetres)
+        {
+            heightMetres = 0;
+            return committedRun.IsAssigned && TerrainSystem.RiverChannelRegistry.TrySampleGround(committedRun.WorldId,
+                worldX, worldZ, committedRun.Revision, out heightMetres, out _);
         }
 
         private static HydroField Derive(WorldDrainage wd, float seaLevelY)
@@ -179,7 +218,8 @@ namespace UniverseCreator.Ecology
         /// <summary>Metres to the nearest water body edge (ocean or lake) at a world XZ.</summary>
         public float DistanceToWaterM(float worldX, float worldZ)
         {
-            return wd.Sample(distAnyM, worldX, worldZ, WorldRead.Bilinear);
+            float distance = wd.Sample(distAnyM, worldX, worldZ, WorldRead.Bilinear);
+            return TryRiverContext(worldX, worldZ, out var river) ? Mathf.Min(distance, Mathf.Max(0, river.SignedBankDistanceMetres)) : distance;
         }
 
         /// <summary>Metres to the nearest SALT body (ocean) - the source of spray inland.</summary>
@@ -195,6 +235,8 @@ namespace UniverseCreator.Ecology
         /// </summary>
         public float WaterSurfaceY(float worldX, float worldZ)
         {
+            if (TryRiverContext(worldX, worldZ, out var river) && Mathf.Max(0, river.SignedBankDistanceMetres) <= wd.Sample(distAnyM, worldX, worldZ, WorldRead.Bilinear))
+                return river.WaterSurfaceY; // UC-T03-09: identical accepted level for water and environment consumers.
             return wd.Sample(surfaceY, worldX, worldZ, WorldRead.Minimum);
         }
 
@@ -205,6 +247,8 @@ namespace UniverseCreator.Ecology
         public WaterBodyKind NearestKind(float worldX, float worldZ)
         {
             byte k = kind[wd.NearestCell(worldX, worldZ)];
+            if (TryRiverContext(worldX, worldZ, out var river) && Mathf.Max(0, river.SignedBankDistanceMetres) <= wd.Sample(distAnyM, worldX, worldZ, WorldRead.Bilinear))
+                return WaterBodyKind.River; // UC-T03-09: river context has a distinct category.
             return k == 1 ? WaterBodyKind.Ocean : WaterBodyKind.Lake;
         }
 

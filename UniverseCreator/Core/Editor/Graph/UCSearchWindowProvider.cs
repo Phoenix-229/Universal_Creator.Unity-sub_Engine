@@ -56,31 +56,36 @@ namespace UniverseCreator.Editor.GraphUI
 
             foreach (NodeCatalogEntry entry in NodeCatalog.All)
             {
+                if (owner != null && owner.EntryFilter != null && !owner.EntryFilter(entry)) continue; // UC-T05-03: explicit node-domain support, not category/name guesses.
                 if (owner != null && owner.CategoryFilter != null &&
                     !owner.CategoryFilter(entry.category)) continue;
                 if (IsRawPortal(entry.type)) continue;   // replaced by the combined item
 
                 items.Add(new KeyValuePair<string, SearchTreeEntry>(
                     entry.category.ToString(),
-                    new SearchTreeEntry(new GUIContent(entry.nodeName)) { level = 2, userData = entry }));
+                    new SearchTreeEntry(new GUIContent(entry.nodeName, entry.tooltip)) { level = 2, userData = entry })); // UC-T05-07: search results carry the catalog's useful node description.
             }
 
             // Height graph (hosts Utility) -> Utility/Portal; texture graph (hosts
             // Texture but not Utility) -> Texture/Portal. A null filter is the height
             // graph, which hosts everything.
-            bool hostsUtility = owner == null || owner.CategoryFilter == null
-                                || owner.CategoryFilter(NodeCategory.Utility);
-            bool hostsTexture = owner != null && owner.CategoryFilter != null
-                                && owner.CategoryFilter(NodeCategory.Texture);
+            bool hostsUtility = false, hostsTexture = false; // UC-T05-07: synthetic pairs obey the same per-domain admission as actual nodes.
+            foreach (var entry in NodeCatalog.All)
+            {
+                if (owner != null && owner.EntryFilter != null && !owner.EntryFilter(entry)) continue;
+                if (owner != null && owner.CategoryFilter != null && !owner.CategoryFilter(entry.category)) continue;
+                if (entry.type == typeof(UniverseCreator.Nodes.Utilities.PortalOutNode)) hostsUtility = true;
+                if (entry.type == typeof(UniverseCreator.Nodes.Texturing.TexturePortalOutNode)) hostsTexture = true;
+            }
 
             if (hostsUtility)
                 items.Add(new KeyValuePair<string, SearchTreeEntry>(
                     NodeCategory.Utility.ToString(),
                     new SearchTreeEntry(new GUIContent("Portal (In + Out)")) { level = 2, userData = PairHeight }));
-            else if (hostsTexture)
+            if (hostsTexture)
                 items.Add(new KeyValuePair<string, SearchTreeEntry>(
-                    NodeCategory.Texture.ToString(),
-                    new SearchTreeEntry(new GUIContent("Portal (In + Out)")) { level = 2, userData = PairTexture }));
+                    NodeCategory.Utility.ToString(),
+                    new SearchTreeEntry(new GUIContent("Typed Material Portal (In + Out)")) { level = 2, userData = PairTexture }));
 
             items.Sort((a, b) =>
             {

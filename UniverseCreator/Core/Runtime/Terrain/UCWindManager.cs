@@ -198,6 +198,7 @@ namespace UniverseCreator.TerrainSystem
         private const float StrengthQuantum = 1f / 64f;
         private int integrationSignature;
         private bool hasIntegrationSignature;
+        private UniverseCreatorObject integrationWorld; // UC-T08-05: native grass writes stay in this world's terrain hierarchy.
 
         // The terrain sync runs on its own slow clock rather than off the signature.
         // Four times a second is enough to pick up a terrain that appeared after the
@@ -219,42 +220,47 @@ namespace UniverseCreator.TerrainSystem
         private Texture2D swayMap;
         private Vector4 swayWindow = new Vector4(0f, 0f, 1f, 1f);
         private bool hasSwayMap;
+        private bool hasRuntimeWeatherWind; // UC-T08-05: one upload owner, with saved authoring independent of transient weather.
+        private Vector2 runtimeWeatherDirection;
+        private float runtimeWeatherSpeed;
+        private UCWeatherSystemManager weatherClock; // UC-T08-06: cached shared clock; standalone legacy wind retains its previous time source.
 
         /// <summary>Unit vector the wind blows towards, in world XZ.</summary>
         public Vector2 DirectionXZ
         {
             get
             {
+                if (hasRuntimeWeatherWind) return runtimeWeatherDirection;
                 float r = directionDegrees * Mathf.Deg2Rad;
                 return new Vector2(Mathf.Sin(r), Mathf.Cos(r));
             }
         }
 
         /// <summary>
-        /// Current gust multiplier, 0.. ~2. Time-varying, so this is the value that
-        /// makes a still scene breathe rather than hold one constant strength.
+        /// Current gust multiplier, zero through two; owned worlds use their shared clock, including pause and seek.
         /// </summary>
         public float CurrentGust
         {
             get
             {
-                float t = CurrentTime();
-                float period = Mathf.Max(0.01f, gustPeriodSeconds);
-
-                // Two waves at incommensurate rates, so the pattern does not repeat
-                // on an obvious beat the way a single sine does.
-                float a = Mathf.Sin(t * (Mathf.PI * 2f / period));
-                float b = Mathf.Sin(t * (Mathf.PI * 2f / (period * 0.37f)));
-                float pulse = (a * 0.7f + b * 0.3f);
-
-                return 1f + pulse * Mathf.Clamp01(gustiness);
+                return GustAtWorldInstant(weatherClock != null ? weatherClock.WorldInstantSeconds : CurrentTime());
             }
+        }
+
+        // UC-T08-06: reduce each phase in double before the sine so distant years do not freeze gusts through float precision loss.
+        internal float GustAtWorldInstant(double seconds)
+        {
+            double period = Weather.ClimateBaselineProduct.Finite(gustPeriodSeconds) ? System.Math.Max(0.01, gustPeriodSeconds) : 8;
+            double secondPeriod = period * 0.37;
+            float a = Mathf.Sin((float)(seconds % period / period * System.Math.PI * 2));
+            float b = Mathf.Sin((float)(seconds % secondPeriod / secondPeriod * System.Math.PI * 2));
+            return 1 + (a * 0.7f + b * 0.3f) * (Weather.ClimateBaselineProduct.Finite(gustiness) ? Mathf.Clamp01(gustiness) : 0);
         }
 
         /// <summary>Wind speed including the current gust, in metres per second.</summary>
         public float CurrentSpeed
         {
-            get { return Mathf.Max(0f, speedMetresPerSecond) * Mathf.Max(0f, CurrentGust); }
+            get { return Mathf.Max(0f, hasRuntimeWeatherWind ? runtimeWeatherSpeed : speedMetresPerSecond) * Mathf.Max(0f, CurrentGust); }
         }
 
         /// <summary>
@@ -283,13 +289,31 @@ namespace UniverseCreator.TerrainSystem
             speedMetresPerSecond = Mathf.Max(0f, speedMPerS);
         }
 
+        /// <summary>UC-T08-05: applies transient weather wind through existing consumers while preserving saved authored direction/speed.</summary>
+        /// <param name="directionXZ">Finite world XZ direction; magnitude is ignored, zero retains the previous effective bearing.</param>
+        /// <param name="speedMPerS">Finite nonnegative sustained speed in metres per second, clamped to 100.</param>
+        /// <exception cref="System.ArgumentOutOfRangeException">Direction or speed is nonfinite.</exception>
+        public void SetRuntimeWeatherWind(Vector2 directionXZ, float speedMPerS)
+        {
+            if (!Weather.ClimateBaselineProduct.Finite(directionXZ.x) || !Weather.ClimateBaselineProduct.Finite(directionXZ.y) || !Weather.ClimateBaselineProduct.Finite(speedMPerS))
+                throw new System.ArgumentOutOfRangeException(nameof(directionXZ));
+            float largest = Mathf.Max(Mathf.Abs(directionXZ.x), Mathf.Abs(directionXZ.y));
+            runtimeWeatherDirection = largest > 0 ? (directionXZ / largest).normalized : DirectionXZ; // UC-T08-05: finite extreme vectors must not overflow normalization.
+            runtimeWeatherSpeed = Mathf.Clamp(speedMPerS, 0, 100); hasRuntimeWeatherWind = true;
+        }
+        /// <summary>Restores the saved authored wind without altering its settings or adding another upload owner.</summary>
+        public void ClearRuntimeWeatherWind() => hasRuntimeWeatherWind = false;
+
         private void OnEnable()
         {
+            integrationWorld = GetComponentInParent<UniverseCreatorObject>(true);
+            weatherClock = UCWeatherSystemManager.FindForWorld(transform);
             Apply();
         }
 
         private void OnDisable()
         {
+            ClearRuntimeWeatherWind(); // UC-T08-05: a retired weather/wind binding cannot retain a transient override.
             // Leave nothing behind that would make an unrelated scene wave.
             Shader.SetGlobalFloat(IdSwayEnabled, 0f);
         }
@@ -338,10 +362,36 @@ namespace UniverseCreator.TerrainSystem
             // by 25 puts the useful range in 0..1 without clipping a storm to flat.
             float strength01 = Mathf.Clamp01(speed / 25f);
 
+            PublishWind(dir, speed, gust); // UC-T08-05: the same uploader serves an explicitly owned camera view.
+            UploadInteractors();
+            ApplyIntegrations(strength01);
+        }
+
+        internal void PublishEnvironmentWind(in Weather.WeatherState weather, bool drivesWind, bool enabled)
+        {
+            float bearing = weather.windDirectionDeg * Mathf.Deg2Rad;
+            PublishWind(drivesWind ? new Vector2(Mathf.Sin(bearing), Mathf.Cos(bearing)) : DirectionXZ,
+                enabled ? (drivesWind ? weather.gustSpeed : CurrentSpeed) : 0,
+                drivesWind && weather.windSpeed > 0 ? weather.gustSpeed / weather.windSpeed : CurrentGust);
+            Shader.SetGlobalTexture(IdSwayTex, swayMap);
+            Shader.SetGlobalVector(IdSwayWindow, swayWindow);
+            Shader.SetGlobalFloat(IdSwayEnabled, enabled && hasSwayMap ? 1 : 0);
+        }
+
+        internal static void ClearEnvironmentWind()
+        {
+            Shader.SetGlobalVector(IdWindDir, new Vector4(0, 0, 1, 0));
+            Shader.SetGlobalVector(IdWindParams, Vector4.zero); Shader.SetGlobalVector(IdWindGust, Vector4.zero);
+            Shader.SetGlobalVector(IdResponse, Vector4.zero); Shader.SetGlobalFloat(IdSwayEnabled, 0);
+        }
+
+        private void PublishWind(Vector2 dir, float speed, float gust)
+        {
+
             Shader.SetGlobalVector(IdWindDir, new Vector4(dir.x, 0f, dir.y, 0f));
 
             Shader.SetGlobalVector(IdWindParams, new Vector4(
-                strength01,                              // x: normalised strength
+                Mathf.Clamp01(speed / 25f),               // x: normalised strength
                 Mathf.Max(0.01f, gustSizeMetres),        // y: gust cell size, metres
                 Mathf.Max(0f, gustTravelSpeed),          // z: gust travel, m/s
                 CurrentTime()));                         // w: wind time
@@ -361,9 +411,6 @@ namespace UniverseCreator.TerrainSystem
                 Mathf.Max(0f, treeResponse),
                 Mathf.Max(0f, waterResponse)));
 
-            UploadInteractors();
-
-            ApplyIntegrations(strength01);
         }
 
         /// <summary>
@@ -424,7 +471,8 @@ namespace UniverseCreator.TerrainSystem
             {
                 int h = 17;
                 h = h * 31 + Mathf.RoundToInt(strength01 / StrengthQuantum);
-                h = h * 31 + Mathf.RoundToInt(directionDegrees * 4f);
+                Vector2 direction = DirectionXZ; // UC-T08-05: built-in terrain grass observes the same effective weather bearing as shaders/WindZone.
+                h = h * 31 + Mathf.RoundToInt(Mathf.Atan2(direction.x, direction.y) * Mathf.Rad2Deg * 4f);
                 h = h * 31 + Mathf.RoundToInt(gustiness * 255f);
                 h = h * 31 + Mathf.RoundToInt(gustPeriodSeconds * 16f);
                 h = h * 31 + Mathf.RoundToInt(treeResponse * 255f);
@@ -509,8 +557,8 @@ namespace UniverseCreator.TerrainSystem
         }
 
         /// <summary>
-        /// Mirrors the wind into Unity's built-in waving-grass settings on every
-        /// terrain in the scene, so a project that has not adopted our detail
+        /// Mirrors the wind into Unity's built-in waving-grass settings on this world's
+        /// owned terrains (or standalone terrains for loose wind), so a project that has not adopted our detail
         /// shader still responds to the same controls.
         /// </summary>
         private void ApplyBuiltInGrass(float strength01)
@@ -524,6 +572,7 @@ namespace UniverseCreator.TerrainSystem
             {
                 UnityEngine.Terrain t = terrains[i];
                 if (t == null || t.terrainData == null) continue;
+                if (!ReferenceEquals(t.GetComponentInParent<UniverseCreatorObject>(true), integrationWorld)) continue;
 
                 TerrainData d = t.terrainData;
 
@@ -731,6 +780,7 @@ namespace UniverseCreator.TerrainSystem
 
         private float CurrentTime()
         {
+            if (weatherClock != null) return (float)weatherClock.WorldInstantSeconds; // UC-T08-06: shader motion observes pause/seek too; shader time retains float precision limits.
 #if UNITY_EDITOR
             // Edit mode has no game clock. When animation has not been asked for,
             // the wind field resolves at a fixed phase, so the still Scene view is

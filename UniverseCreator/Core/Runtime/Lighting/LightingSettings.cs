@@ -116,16 +116,46 @@ namespace UniverseCreator.TerrainSystem.Lighting
         [Range(0.1f, 2f)]
         public float moonDiscSizeDeg = LightingConstants.MoonDiscDiameterDeg;
 
+        [Tooltip("Display ceiling for the sun disc after exposure (0 = uncapped, the old pure-white glare). A real sun is millions of times brighter than the sky, " +
+                 "which clips every colour channel to white and blooms into a huge blob; a soft ceiling keeps the disc small, bright and tinted. Hue and angular size are unchanged.")]
+        [Range(0f, 100f)]
+        public float sunDiscDisplayPeak = 4f;
+
+        [Tooltip("Display ceiling for the moon disc after exposure (0 = uncapped). Keeps the moon a crisp bright disc instead of a white bloom.")]
+        [Range(0f, 100f)]
+        public float moonDiscDisplayPeak = 2f;
+
+        /// <summary>Artistic low-sun colour from 0 (base atmosphere) to 2 (strong), applied to the light, disc and sunward horizon.</summary>
+        [Tooltip("Low-sun colour strength. 0 uses the base atmosphere, 1 gives a gold-orange dawn and a redder dusk, and 2 strengthens both. High sunlight keeps its daytime colour.")]
+        [Range(0f, 2f)]
+        public float sunHorizonWarmth = 1f;
+
+        // UC celestial repair: visible, saved controls consumed by the existing sky owner.
+        [Tooltip("Draw the retained Bright Star Catalog at night using game latitude/date/time. No per-star scene objects.")]
+        public bool enableStars = true;
+
+        /// <summary>Scales catalog star radiance from 0..4; automatic time, moonlight and weather attenuation still apply.</summary>
+        [Tooltip("Artistic multiplier for catalog stars, 0..4. Relative visual magnitudes and shared sky exposure remain unchanged.")]
+        [Range(0f, 4f)]
+        public float starBrightness = 1f;
+
         // -- Night and exposure --------------------------------------------------
 
-        [Tooltip("lux. A small non-zero playability floor under the physical night key illuminance - " +
-                 "labelled as an override, not physics. Set to 0 for a true physical moonless night.")]
+        [Tooltip("lux. An authored playability floor under the physical night key illuminance - an " +
+                 "override, not physics. 0 (default) is the true physical starlight night with zero " +
+                 "regression; raise it (0.05 is a navigable reference) to keep a moonless night from " +
+                 "going runaway-dark. NightFloor.DefaultNightFloorLux holds that 0.05 reference.")]
         [Range(0f, 1f)]
-        public float nightFloorLux = NightFloor.DefaultNightFloorLux;
+        public float nightFloorLux = 0f;
 
         [Tooltip("How the display exposure is chosen. Physical is the deterministic default derived " +
                  "from the scene's key illuminance; Manual and Adaptive are the alternatives.")]
         public ExposureMode exposureMode = ExposureMode.Physical;
+
+        /// <summary>UC-T08-07: fixed photographic EV100 in Manual mode, -16..24 stops; captured graph EV bias is applied afterward.</summary>
+        [Tooltip("EV100. Fixed exposure in Manual mode (-16..24); lighting, sky, ambient and fog share this stop. Physical/Adaptive ignore it.")]
+        [Range(-16f, 24f)]
+        public float manualExposureEv = 12f;
 
         // -- Multi-bounce feedback (appended; do not reorder above) --------------
 
@@ -174,6 +204,32 @@ namespace UniverseCreator.TerrainSystem.Lighting
         [Range(0f, 0.98f)]
         public float ssrTemporalWeight = 0.9f;
 
+        // -- Cloud shadow softening (appended; do not reorder above) ------------
+
+        [Tooltip("Opt-in. When on, cloud cover softens the sun's shadows: the directional light's " +
+                 "shadow strength follows SkyLightSplit (full and hard under a clear sky, collapsing " +
+                 "to shadowless under full overcast) instead of staying hard at all times. OFF " +
+                 "(default) leaves the sun's shadowStrength exactly as it was - zero regression.")]
+        public bool cloudSoftensShadows = false;
+
+        // -- Irradiance GI grid go-live (appended; do not reorder above) --------
+
+        [Tooltip("Opt-in. Fill and upload the irradiance probe grid so the sky/SSGI/reflection " +
+                 "shaders read real stored bounce light (UCSampleIrradiance) instead of the engine " +
+                 "ambient fallback. The probe-count and vertical-stack dials above (probeSpacing, " +
+                 "probesPerFrame, bounceStrength, multiBounce, multiBounceClamp, skyVisibilityDirections, " +
+                 "emissiveContributorsPerProbe) only reach the live scene when this is on. OFF (default) " +
+                 "binds no grid, so the shader returns the engine ambient exactly as today - zero " +
+                 "regression. Spacing scales coarser on lower tiers, so the mobile floor fills far " +
+                 "fewer probes; the fill is budgeted to probesPerFrame so it never spikes a frame.")]
+        public bool enableIrradianceGI = false;
+
+        [Tooltip("Opt-in. Apply the module's tonemapping through one low-priority global URP Volume " +
+                 "(ACES by default) so a physically-exposed HDR scene maps to display instead of " +
+                 "clipping. OFF (default) adds no Volume, so the current look is unchanged; the Volume " +
+                 "the module adds sits far below an author's own Volume, which always wins. Requires URP.")]
+        public bool enableModuleTonemapping = false;
+
         /// <summary>
         /// Clamps every dial to the real range its tooltip promises, in place. Pure and
         /// idempotent - the same input yields the same output and a second call changes
@@ -194,7 +250,9 @@ namespace UniverseCreator.TerrainSystem.Lighting
             cloudShadowScale   = Mathf.Clamp(cloudShadowScale, 0.00005f, 0.005f);
             sunDiscSizeDeg     = Mathf.Clamp(sunDiscSizeDeg, 0.1f, 2f);
             moonDiscSizeDeg    = Mathf.Clamp(moonDiscSizeDeg, 0.1f, 2f);
+            starBrightness = float.IsNaN(starBrightness) || float.IsInfinity(starBrightness) ? 1f : Mathf.Clamp(starBrightness, 0f, 4f);
             nightFloorLux      = Mathf.Clamp(nightFloorLux, 0f, 1f);
+            manualExposureEv = float.IsNaN(manualExposureEv) || float.IsInfinity(manualExposureEv) ? 12f : Mathf.Clamp(manualExposureEv, -16f, 24f);
             multiBounceClamp   = Mathf.Clamp(multiBounceClamp, 1f, 16f);
             traceBudgetMicroseconds = Mathf.Clamp(traceBudgetMicroseconds, 2f, 200f);
             skyVisibilityDirections = Mathf.Clamp(skyVisibilityDirections, 4, 32);

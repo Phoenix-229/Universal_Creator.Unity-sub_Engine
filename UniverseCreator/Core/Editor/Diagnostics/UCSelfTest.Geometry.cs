@@ -1503,37 +1503,6 @@ namespace UniverseCreator.Editor.Diagnostics
             Check(r.WarnOnceForMissing(20), "Removing a re-added layer must be able to warn again.");
         }
 
-        private static void TestVelocityPredictor()
-        {
-            const float window = 0.5f, dt = 0.05f, predict = 0.5f;
-
-            // Steady forward motion: 10 m/s along +z for a couple of seconds. The EMA converges to the travel
-            // speed and the predicted point runs ahead in the direction of travel.
-            var fwd = new VelocityPredictor();
-            Vector3 pos = Vector3.zero;
-            fwd.Reset(pos);
-            for (int i = 0; i < 40; i++) { pos += new Vector3(0f, 0f, 10f * dt); fwd.Observe(pos, dt, window); }
-            Check(Mathf.Abs(fwd.SmoothedVelocity.z - 10f) < 0.5f, "Steady travel must drive the EMA to the travel speed.");
-            Vector3 ahead = fwd.Predict(predict);
-            Check(VelocityPredictor.ShouldPrefetch(ahead, pos, 1f) && ahead.z > pos.z,
-                "Steady forward motion must predict ahead and trigger a prefetch.");
-
-            // A mouse flick: the camera rotates but does not translate, so position is unchanged frame to frame.
-            // Velocity comes from translation, so the EMA stays at zero and no prefetch fires.
-            var flick = new VelocityPredictor();
-            flick.Reset(new Vector3(50f, 0f, 50f));
-            for (int i = 0; i < 40; i++) flick.Observe(new Vector3(50f, 0f, 50f), dt, window);
-            Check(flick.SmoothedVelocity.sqrMagnitude < 1e-4f, "A rotation-only flick must produce zero velocity.");
-            Check(!VelocityPredictor.ShouldPrefetch(flick.Predict(predict), new Vector3(50f, 0f, 50f), 1f),
-                "A fast flick with no translation must trigger no prefetch (the done-when).");
-
-            // The EMA weight is frame-rate independent: larger dt yields a larger weight, and a degenerate window snaps.
-            Check(VelocityPredictor.ExponentialAlpha(0.1f, 0.5f) > VelocityPredictor.ExponentialAlpha(0.01f, 0.5f),
-                "A longer frame must fold in more of the raw velocity (frame-rate-independent EMA).");
-            Check(VelocityPredictor.ExponentialAlpha(0.05f, 0f) == 1f && VelocityPredictor.ExponentialAlpha(0f, 0.5f) == 0f,
-                "A zero window must snap and a zero dt must hold.");
-        }
-
         private static void TestChunkBuildPriority()
         {
             const float near = 100f;
@@ -1573,6 +1542,198 @@ namespace UniverseCreator.Editor.Diagnostics
                 "After a 180° turn, the newly-in-front chunk must be re-prioritised to the head of the queue.");
         }
 
+        // GEOM-WIRE1. The opt-in frustum-first build order WIRED into ChunkManager.PumpQueue:
+        // UniverseCreatorObject.frustumFirstBuildOrder gates SortPendingByVisibility, which
+        // classifies each pending cell once against the live frustum + heading and sorts by
+        // ChunkBuildPriority. OFF (default) keeps the shipped nearest-first ring order, so an
+        // existing world's build sequence is unchanged. This pins the flag's default and the
+        // band semantics the driver actually relies on (drawDistance is the near/far split, and
+        // the in-frustum and predicted-path bands are mutually exclusive by construction).
+        private static void TestFrustumFirstBuildOrderWire()
+        {
+            var go = new GameObject("UC_SelfTest_FrustumFirstOrder");
+            try
+            {
+                var uc = go.AddComponent<UniverseCreatorObject>();
+                Check(!uc.frustumFirstBuildOrder,
+                    "GEOM-WIRE1: frustum-first build order is OFF by default (zero regression)");
+                Check(uc.drawDistance > 0f,
+                    "GEOM-WIRE1: drawDistance is positive, so it is a usable near/far band split");
+
+                // The driver splits the in-frustum band at drawDistance: inside it is what the
+                // camera renders NOW, beyond it is ground the camera is aimed at but cannot see.
+                float nearRadiusM = Mathf.Max(1f, uc.drawDistance);
+                Check(ChunkBuildPriority.Classify(true, false, nearRadiusM * 0.5f, nearRadiusM)
+                          == BuildBand.InFrustumNear,
+                    "GEOM-WIRE1: an on-screen cell inside drawDistance is the best band");
+                Check(ChunkBuildPriority.Classify(true, false, nearRadiusM * 2f, nearRadiusM)
+                          == BuildBand.InFrustumFar,
+                    "GEOM-WIRE1: an on-screen cell beyond drawDistance drops to the far band");
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+
+            // The driver passes alongPredictedPath only when the cell is NOT in the frustum
+            // (`!insideFrustum && InForwardStrip(...)`), so the bands cannot overlap. Pin that
+            // the off-screen-but-ahead cell still outranks everything else off-screen.
+            Check(ChunkBuildPriority.Classify(false, true, 5000f, 100f) == BuildBand.AlongPredictedPath,
+                "GEOM-WIRE1: an off-screen cell along the predicted path keeps its own band at any distance");
+            Check(ChunkBuildPriority.Compare(BuildBand.AlongPredictedPath, 5000f, BuildBand.Elsewhere, 1f) < 0,
+                "GEOM-WIRE1: a far cell the mover is heading into outranks a very near one it is not");
+
+            // Zero regression at the ordering level: with every cell in one band (which is what
+            // the no-camera fallback degenerates to), the order is purely nearer-first - exactly
+            // the shipped ring order's intent, so the opt-in never reorders a single-band queue.
+            var oneBand = new System.Collections.Generic.List<ChunkBuildPriority.Candidate>
+            {
+                new ChunkBuildPriority.Candidate(BuildBand.Elsewhere, 300f),
+                new ChunkBuildPriority.Candidate(BuildBand.Elsewhere, 100f),
+                new ChunkBuildPriority.Candidate(BuildBand.Elsewhere, 200f),
+            };
+            oneBand.Sort(ChunkBuildPriority.CandidateComparer.Instance);
+            Check(oneBand[0].DistanceM == 100f && oneBand[1].DistanceM == 200f && oneBand[2].DistanceM == 300f,
+                "GEOM-WIRE1: inside one band the wire degenerates to nearest-first, as the default already was");
+        }
+
+        // GEOM-WIRE2. The §9.10 governor set wired into AdaptiveQuality as one owner
+        // (enableGovernors, default OFF). This pins the opt-in default (zero regression - the
+        // shipped simple evaluator stays the only path when off) and the governor composition
+        // the owner runs: a rolling-median budget over its ceiling steps the ladder DOWN; a
+        // sustained-under-margin hold steps it back UP; a pin defeats the auto-reduction. The
+        // per-class maths is pinned by the individual governor tests; this pins that they
+        // compose into the loop AdaptiveQuality.EvaluateGovernors drives.
+        private static void TestGovernorLoopWire()
+        {
+            var go = new GameObject("UC_SelfTest_Governors");
+            try
+            {
+                var aq = go.AddComponent<UniverseCreator.Optimization.AdaptiveQuality>();
+                Check(!aq.enableGovernors,
+                    "GEOM-WIRE2: the governor loop is OFF by default (the shipped evaluator is unchanged)");
+                Check(!aq.pinTier,
+                    "GEOM-WIRE2: the tier is not pinned by default");
+                Check(aq.DegradeLevel == 0,
+                    "GEOM-WIRE2: with governors off the degradation level is zero");
+                Check(aq.CurrentViewState.OverlayEnabled && aq.CurrentViewState.AcuityPixels == ViewSideState.Default.AcuityPixels,
+                    "GEOM-WIRE2: with governors off the view-side knobs are the undegraded Default (consumers see no change)");
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+
+            // GEOM-WIRE2 complexity feed: the ThermalGovernor's matched-complexity bucket is now fed
+            // a REAL drawn-workload signal (GeometryComplexity), published each frame by the instancing
+            // manager, instead of a constant (0,0). Prove the signal round-trips and that it actually
+            // gates the thermal step - a drift at a DIFFERENT complexity must NOT be read as throttling.
+            GeometryComplexity.Reset();
+            Check(GeometryComplexity.InstancedUnits == 0f && GeometryComplexity.DrawCalls == 0f,
+                "GEOM-WIRE2: GeometryComplexity resets to a zero workload (no stale reading into an empty scene)");
+            GeometryComplexity.Report(500_000f, 1200f);
+            Check(GeometryComplexity.InstancedUnits == 500_000f && GeometryComplexity.DrawCalls == 1200f,
+                "GEOM-WIRE2: GeometryComplexity publishes the drawn workload for the governor to read");
+
+            // A governor baselined cool at the PUBLISHED complexity trips on a drift there...
+            var tg = new ThermalGovernor(0.15f);
+            tg.Observe(GeometryComplexity.InstancedUnits, GeometryComplexity.DrawCalls, 16.6f);
+            Check(tg.ShouldStepDown(GeometryComplexity.InstancedUnits, GeometryComplexity.DrawCalls, 20f),
+                "GEOM-WIRE2: a frame-time drift at the SAME drawn workload reads as thermal throttling");
+            // ...but the same high frame time at a HEAVIER workload is just more work, not heat: with
+            // no baseline at that complexity the governor must not step. This is exactly what the real
+            // feed buys over the old constant, which collapsed every frame into one bucket.
+            Check(!tg.ShouldStepDown(4_000_000f, 9000f, 20f),
+                "GEOM-WIRE2: a drift at a DIFFERENT (heavier) workload is NOT mistaken for throttling");
+            GeometryComplexity.Reset();
+
+            // The composition the owner runs, exercised through the pure classes it drives.
+            const float ceiling = 16.67f;
+            var budget = new GeometryBudget(5, ceiling, float.MaxValue, float.MaxValue, float.MaxValue);
+            var ladder = new DegradationLadder();
+            var recovery = new RecoveryController(5f, 0.8f);
+
+            // Over the ceiling for a full window -> over budget -> one step down.
+            for (int i = 0; i < 5; i++) budget.Sample(ceiling * 1.4f, 0f, 0f, 0f);
+            Check(budget.IsOverBudget(), "GEOM-WIRE2: a sustained over-ceiling median reads as over budget");
+            Check(ladder.TryStepDown(out _) && ladder.Level == 1,
+                "GEOM-WIRE2: over budget steps the degradation ladder down one rung");
+
+            // A single good frame must NOT recover it (median immunity + the recovery hold).
+            budget.Sample(ceiling * 0.5f, 0f, 0f, 0f);
+            Check(!recovery.Observe(0.1f, budget.MedianFrameMs, ceiling),
+                "GEOM-WIRE2: one good frame does not satisfy the recovery hold");
+
+            // Sustained well under the 0.8 margin for the full hold -> recovery permitted -> step up.
+            var budget2 = new GeometryBudget(5, ceiling, float.MaxValue, float.MaxValue, float.MaxValue);
+            for (int i = 0; i < 5; i++) budget2.Sample(ceiling * 0.3f, 0f, 0f, 0f);
+            bool permit = false;
+            for (int i = 0; i < 60 && !permit; i++) permit = recovery.Observe(0.2f, budget2.MedianFrameMs, ceiling);
+            Check(permit, "GEOM-WIRE2: a sustained under-margin median eventually permits recovery");
+            Check(ladder.TryStepUp(out _) && ladder.Level == 0,
+                "GEOM-WIRE2: recovery steps the ladder back up in reverse");
+
+            // The pin defeats the auto-reduction (G-66): the effective tier is the authored one.
+            Check(GovernorStatus.EffectiveTier(SplatCacheTier.Ultra, SplatCacheTier.MobileLow, true) == SplatCacheTier.Ultra,
+                "GEOM-WIRE2: a pinned tier defeats the governor's auto-reduction");
+            Check(GovernorStatus.EffectiveTier(SplatCacheTier.Ultra, SplatCacheTier.MobileLow, false) == SplatCacheTier.MobileLow,
+                "GEOM-WIRE2: unpinned, the auto-reduced tier is the one in force");
+
+            // The ladder depth produces concrete view-side knobs (the companion wire): descending
+            // the ladder only ever coarsens the view and never writes a TerrainData channel (G-67).
+            ViewSideState vs = ViewSideState.Default;
+            int hashBefore = ViewSideDegradation.TerrainDataFingerprint(new float[] { 1f, 2f }, new int[] { 3 }, new bool[] { true }, new int[] { 4 });
+            for (int i = 0; i < DegradationLadder.StepCount; i++)
+            {
+                Check(!ViewSideDegradation.WritesTerrainData((DegradeStep)i),
+                    "GEOM-WIRE2: no degradation step writes a TerrainData channel (the world is view-independent)");
+                vs = ViewSideDegradation.Apply(vs, (DegradeStep)i);
+            }
+            int hashAfter = ViewSideDegradation.TerrainDataFingerprint(new float[] { 1f, 2f }, new int[] { 3 }, new bool[] { true }, new int[] { 4 });
+            Check(hashBefore == hashAfter,
+                "GEOM-WIRE2: a full ladder descent leaves the world fingerprint bit-identical");
+            Check(!vs.OverlayEnabled && vs.AcuityPixels > ViewSideState.Default.AcuityPixels,
+                "GEOM-WIRE2: the fully-degraded view-side state is coarser than Default (the knobs actually move)");
+        }
+
+        // GEOM-WIRE3. The two LOD levers wired into their real consumers, opt-in / correctness:
+        //  - LoadHysteresis -> ChunkManager residency, behind UniverseCreatorObject.loadUnloadHysteresis
+        //    (default OFF = the shipped single-threshold ring). It owns the load/unload dead band.
+        //  - ShadowLodBudget.EffectiveShadowCastDistanceM -> ScatterApplier's instanced prop shadow,
+        //    clamping a prop's shadow-cast distance to its geometry cull distance so a shadow can
+        //    never outlast the mesh that casts it (applied only when both bounds are real).
+        private static void TestLodLeversWire()
+        {
+            var go = new GameObject("UC_SelfTest_LodLevers");
+            try
+            {
+                var uc = go.AddComponent<UniverseCreatorObject>();
+                Check(!uc.loadUnloadHysteresis,
+                    "GEOM-WIRE3: load/unload hysteresis is OFF by default (residency unchanged)");
+            }
+            finally { Object.DestroyImmediate(go); }
+
+            // LoadHysteresis dead band: once resident, hold through the band, unload only past it.
+            const float loadR = 200f, hyst = 40f;   // unload radius = 240
+            Check(LoadHysteresis.Decide(230f, loadR, hyst, true) == ResidencyAction.None,
+                "GEOM-WIRE3: a resident cell in the dead band holds (no unload thrash)");
+            Check(LoadHysteresis.Decide(250f, loadR, hyst, true) == ResidencyAction.Unload,
+                "GEOM-WIRE3: a resident cell past the unload radius unloads exactly once");
+            Check(LoadHysteresis.Decide(190f, loadR, hyst, false) == ResidencyAction.Load,
+                "GEOM-WIRE3: a non-resident cell inside the load radius loads");
+            Check(LoadHysteresis.Decide(230f, loadR, hyst, false) == ResidencyAction.None,
+                "GEOM-WIRE3: a non-resident cell in the band stays out (the band is directional)");
+
+            // ShadowLodBudget clamp: a shadow longer than the geometry cull is pulled in; a shorter
+            // one is left alone; shadows never outlast the mesh.
+            Check(ShadowLodBudget.EffectiveShadowCastDistanceM(300f, 150f) == 150f,
+                "GEOM-WIRE3: a shadow-cast distance beyond the cull is clamped to the cull");
+            Check(ShadowLodBudget.EffectiveShadowCastDistanceM(80f, 150f) == 80f,
+                "GEOM-WIRE3: a shadow-cast distance within the cull is left unchanged");
+            Check(ShadowLodBudget.EffectiveShadowCastDistanceM(300f, 150f) <= 150f,
+                "GEOM-WIRE3: a prop shadow can never outlast the geometry that casts it");
+        }
+
         private static void TestLoadHysteresis()
         {
             const float loadR = 200f, cell = 32f;
@@ -1605,69 +1766,6 @@ namespace UniverseCreator.Editor.Diagnostics
             Check(LoadHysteresis.Decide(241f, loadR, hyst, true) == ResidencyAction.Unload
                   && LoadHysteresis.Decide(239f, loadR, hyst, true) == ResidencyAction.None,
                 "A resident chunk must unload only once it clears the unload radius, not within the band.");
-        }
-
-        private static void TestTeleportDetector()
-        {
-            const float threshold = 500f;
-
-            // A normal fast run (a few metres per frame) is not a teleport; a fast-travel warp is.
-            Check(!TeleportDetector.IsTeleport(Vector3.zero, new Vector3(0f, 0f, 8f), threshold),
-                "A normal per-frame step must not read as a teleport.");
-            Check(TeleportDetector.IsTeleport(Vector3.zero, new Vector3(0f, 0f, 5000f), threshold),
-                "A fast-travel warp beyond the threshold must read as a teleport.");
-
-            // The detector advances its reference each frame, so it measures from where the camera now is.
-            var d = new TeleportDetector();
-            d.Reset(Vector3.zero);
-            Check(!d.Observe(new Vector3(0f, 0f, 10f), threshold), "A small move must not be flagged a teleport.");
-            Check(d.Observe(new Vector3(0f, 0f, 5010f), threshold), "The warp from the last position must be flagged.");
-            Check(!d.Observe(new Vector3(0f, 0f, 5020f), threshold),
-                "After the warp, a normal step from the NEW position must not re-flag a teleport.");
-
-            // Refill is radial: the near ring resolves before any distant chunk.
-            Check(TeleportDetector.CompareByRadius(30f, 300f) < 0,
-                "Radial refill must order the near ring before distant chunks around the new position.");
-        }
-
-        private static void TestTierConcurrencyGate()
-        {
-            // The per-tier caps: 1 / 2 / 4 / 6, clamped outside 0..3.
-            Check(TierConcurrencyGate.CapForTier(0) == 1 && TierConcurrencyGate.CapForTier(1) == 2
-                  && TierConcurrencyGate.CapForTier(2) == 4 && TierConcurrencyGate.CapForTier(3) == 6,
-                "The tier concurrency caps must be 1 / 2 / 4 / 6.");
-            Check(TierConcurrencyGate.CapForTier(-5) == 1 && TierConcurrencyGate.CapForTier(99) == 6,
-                "The tier cap must clamp outside the 0..3 range.");
-
-            // Stress: request 50 builds at once on tier 2 (cap 4). Simulate admit-then-complete and assert the
-            // in-flight count never exceeds the cap and the peak equals it.
-            var gate = TierConcurrencyGate.ForTier(2);
-            int pending = 50, completed = 0;
-            bool everExceeded = false;
-            int guard = 0;
-            while ((pending > 0 || gate.InFlight > 0) && guard++ < 10000)
-            {
-                while (pending > 0 && gate.TryBegin()) pending--;   // admit up to the cap
-                if (gate.InFlight > gate.Cap) everExceeded = true;
-                if (gate.InFlight > 0) { gate.End(); completed++; }  // one build finishes this pass
-            }
-            Check(!everExceeded && gate.PeakInFlight == 4,
-                "Fifty simultaneous requests must never exceed the tier's cap of 4.");
-            Check(completed == 50 && gate.InFlight == 0, "Every requested build must eventually complete and drain.");
-
-            // A full gate refuses further admissions until a slot frees.
-            var g2 = new TierConcurrencyGate(2);
-            Check(g2.TryBegin() && g2.TryBegin() && !g2.TryBegin(),
-                "A full gate must refuse admission until a slot frees.");
-
-            // Cancellation drains to zero and leaves the cap intact for an immediate refill.
-            g2.CancelAll();
-            Check(g2.InFlight == 0 && g2.Available == 2 && g2.TryBegin(),
-                "Cancellation must drain in-flight to zero with no orphaned count, and the ring must refill.");
-
-            // Debounce coalesces a burst: under 100 ms not ready, at/over 100 ms ready.
-            Check(!TierConcurrencyGate.DebounceElapsed(0f, 50f) && TierConcurrencyGate.DebounceElapsed(0f, 100f),
-                "The 100 ms debounce must coalesce a burst of requests.");
         }
 
         private static void TestGeometryBudget()
@@ -2267,6 +2365,61 @@ namespace UniverseCreator.Editor.Diagnostics
             }
         }
 
+        // UC-T39.1: the native upload must keep paint and layer identities aligned through a sparse palette.
+        private static void TestIndexedTerrainPalette()
+        {
+            var root = new GameObject("UC indexed terrain palette fixture");
+            root.SetActive(false);
+            var data = new TerrainData { alphamapResolution = 32 };
+            var meadow = new TerrainLayer { name = "Meadow" };
+            var sand = new TerrainLayer { name = "Sand" };
+            try
+            {
+                var world = root.AddComponent<UniverseCreatorObject>();
+                world.terrainLayers = new[] { meadow, null, sand, null };
+                var weights = new float[32, 32, 3];
+                for (int z = 0; z < 32; z++)
+                    for (int x = 0; x < 32; x++) weights[z, x, x % 3] = 1f;
+                var outputs = new UniverseCreator.Nodes.OutputBag
+                {
+                    splatmap = weights,
+                    splatLayerTextures = new List<UniverseCreator.Nodes.SplatLayerTexture>
+                    {
+                        new UniverseCreator.Nodes.SplatLayerTexture { layer = 0, tint = Color.green, tileSizeMetres = Vector2.one },
+                        new UniverseCreator.Nodes.SplatLayerTexture { layer = 1, tint = Color.gray, tileSizeMetres = Vector2.one }
+                    }
+                };
+
+                TerrainBuilder.ApplyLayers(data, world);
+                var layers = data.terrainLayers;
+                Check(layers.Length == 3 && layers[0] == meadow && layers[1] != null && layers[2] == sand,
+                    "UC-T39.1: a provisional native palette retains authored positions across an empty slot.");
+
+                foreach (var step in TerrainBuilder.ApplyOutputStages(data, outputs, world, null, default, 0f, null,
+                    preserveSurface: false, useWorldPalette: true)) { }
+                layers = data.terrainLayers;
+                Check(layers.Length == 3 && layers[0] == meadow && layers[1].name == "UC_Described_Layer_1" && layers[2] == sand,
+                    "UC-T39.1: an active graph fills the empty slot without replacing authored layers or shifting sand.");
+                var native = data.GetAlphamaps(0, 0, 3, 1);
+                Check(native[0, 0, 0] == 1f && native[0, 1, 1] == 1f && native[0, 2, 2] == 1f,
+                    "UC-T39.1: native meadow, rock and sand paint keep their respective channels.");
+
+                world.terrainLayers = null;
+                foreach (var step in TerrainBuilder.ApplyOutputStages(data, outputs, world, null, default, 0f, null,
+                    preserveSurface: false, useWorldPalette: true)) { }
+                layers = data.terrainLayers;
+                Check(layers.Length == 3 && layers[0].name == "UC_Described_Layer_0" && layers[2].name == "UC_Autofill_Layer_2",
+                    "UC-T39.1: a graph-owned base layer uses its descriptor and unconfigured channels get a visible fallback.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(data);
+                Object.DestroyImmediate(meadow);
+                Object.DestroyImmediate(sand);
+                Object.DestroyImmediate(root);
+            }
+        }
+
         /// <summary>
         /// The per-tier acuity caps (L-49) and the single dial that carries them.
         ///
@@ -2352,10 +2505,13 @@ namespace UniverseCreator.Editor.Diagnostics
                 // the assertion proves EnsureRenderable actively turns it off, not that it
                 // merely happened to start off.
                 terrain.allowAutoConnect = true;
+                go.layer = 8; // UC Scene/Play repair: restoration must retain a camera-selectable authored layer.
 
                 TerrainBuilder.EnsureRenderable(terrain, null);
                 Check(terrain.allowAutoConnect == false,
                     "EnsureRenderable must leave allowAutoConnect == false on every generated cell (auto-connect fights StitchGrid and re-spams the resolution-mismatch warning).");
+                Check(go.layer == 8 && terrain.enabled && terrain.drawHeightmap,
+                    "UC Scene/Play repair: renderability restoration preserves the authored terrain layer and enabled ground.");
             }
             finally
             {

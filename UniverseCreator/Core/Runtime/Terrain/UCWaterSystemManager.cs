@@ -406,10 +406,14 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         public int RebuildAll()
         {
-            UCWaterBody[] bodies = Bodies;
+            UniverseCreatorObject uc = World;
+            if (uc != null && uc.graph != null) PushSceneDataToGraph(uc.graph);
+
+            // UC-T04-07: build each body once with receivers prepared first.
+            UCWaterBody[] bodies = UCWaterBody.GetWaterRebuildOrder(Bodies);
             int n = 0;
             for (int i = 0; i < bodies.Length; i++)
-                if (RebuildBody(bodies[i])) n++;
+            { bodies[i].RebuildOrderedWaterBody(); n++; }
             return n;
         }
 
@@ -505,7 +509,221 @@ namespace UniverseCreator.TerrainSystem
         /// </summary>
         public int ApplyToGraph(Graph graph)
         {
+            PushSceneDataToGraph(graph);
             return WalkSeaLevelReaders(graph, true, nodeSeaLevel);
+        }
+
+        /// <summary>
+        /// Hands the scene's river courses, lake footprints and river profiles to the graph's nodes.
+        /// FIX 2026-10-19 (the cause of "River Course Input does nothing"): these pushes used to ride
+        /// ApplyToGraph, which SyncSeaLevelFromOcean / AdoptNodeSeaLevel only reach when the sea level
+        /// MOVED. On every ordinary bake the sea level had not moved, so the course was never pushed,
+        /// the node held an empty list and emitted an empty mask. Both entry points now push
+        /// unconditionally before their early-out.
+        /// </summary>
+        public void PushSceneDataToGraph(Graph graph)
+        {
+            if (graph == null) return;
+            PushRiverCoursesToGraph(graph);
+            PushLakeFootprintsToGraph(graph);
+            BakeRiverProfilesInGraph(graph);
+        }
+
+        /// <summary>
+        /// RIV-3: bakes every River Seed Course node's authored profile curves into the worker-safe
+        /// lookup tables its Generate reads. Returns how many nodes were baked.
+        /// </summary>
+        /// <remarks>
+        /// WHY THIS HAS TO HAPPEN HERE. `AnimationCurve.Evaluate` is NOT thread-safe - it mutates
+        /// an internal evaluation cache - and a node's Generate runs on a worker Task. So the
+        /// curves are sampled to float tables on the MAIN thread and only the tables are read
+        /// during the bake. This rides <see cref="ApplyToGraph"/>, the water system's existing
+        /// sync-to-graph moment, for the same reason the river courses and sea level do: it is the
+        /// one main-thread point that runs before the graph evaluates. An edited curve is picked up
+        /// on the next sync, exactly as an edited sea level is.
+        ///
+        /// Static because it needs no instance state - which also lets the self-test drive it with
+        /// a bare Graph instead of standing up a whole manager component.
+        ///
+        /// A node whose profile is disabled is still baked: baking is cheap, and it means enabling
+        /// the toggle in the inspector does not also require a re-sync to take effect.
+        /// </remarks>
+        public static int BakeRiverProfilesInGraph(Graph graph)
+        {
+            if (graph == null || graph.nodes == null) return 0;
+
+            int baked = 0;
+            for (int i = 0; i < graph.nodes.Count; i++)
+            {
+                UniverseCreator.Nodes.Selectors.RiverSeedCourseNode node =
+                    graph.nodes[i] as UniverseCreator.Nodes.Selectors.RiverSeedCourseNode;
+                if (node == null || node.profile == null) continue;
+
+                node.profile.Bake();
+                baked++;
+            }
+            return baked;
+        }
+
+        /// <summary>
+        /// Pushes every hand-drawn river's baked world course into the graph's River Course Input
+        /// nodes, so a manual river shows up as a River Mask for Banks / Water Mask / scatter
+        /// exclusion. Nodes are pure and cannot reach the scene, so the course is handed in here -
+        /// the same push model as the sea level above. A node with no manual rivers is cleared, so
+        /// it emits an empty mask rather than a stale one. Returns how many nodes were pushed to.
+        /// </summary>
+        /// <remarks>
+        /// Rides <see cref="ApplyToGraph"/>, the water system's sync-to-graph moment, so a river
+        /// edited then re-synced re-pushes exactly as an edited sea level does. It does NOT carve
+        /// or fill: the manual river owns its own trench (BuildRiverDig) and water surface
+        /// (BuildRiverBody); this only tells the graph where the channel is.
+        /// </remarks>
+        public int PushRiverCoursesToGraph(Graph graph)
+        {
+            return PushRiverCoursesToGraph(graph, GetComponentsInChildren<UCWaterBody>(true));
+        }
+
+        /// <summary>UC-T01-06/07: captures only enabled water bodies owned by a world into its detached bake graph.</summary>
+        /// <param name="graph">Snapshot graph; null is a no-op. Its scene-input nodes are cleared when no matching bodies exist.</param>
+        /// <param name="world">World hierarchy owner; null is a no-op. Coordinates and heights are in world metres.</param>
+        /// <remarks>Main thread, once per bake. Nested or overlapping worlds cannot contribute bodies.</remarks>
+        public static void PrepareWorldInputs(Graph graph, UniverseCreatorObject world)
+        {
+            if (graph == null || world == null) return;
+            UCWaterBody[] bodies = world.GetComponentsInChildren<UCWaterBody>(true);
+            for (int i = 0; i < bodies.Length; i++)
+                if (bodies[i] != null && (!bodies[i].isActiveAndEnabled || bodies[i].CarveWorld != world)) bodies[i] = null;
+            PushRiverCoursesToGraph(graph, bodies);
+            PushLakeFootprintsToGraph(graph, bodies);
+        }
+
+        // UC-T01-06/07: one course preparation path for inspector sync and isolated world bakes.
+        private static int PushRiverCoursesToGraph(Graph graph, UCWaterBody[] bodies)
+        {
+            if (graph == null || graph.nodes == null) return 0;
+            int pushed = 0;
+
+            for (int i = 0; i < graph.nodes.Count; i++)
+            {
+                RiverCourseInputNode node = graph.nodes[i] as RiverCourseInputNode;
+                if (node == null) continue;
+
+                List<RiverCourseInputNode.ManualRiverCourse> courses =
+                    new List<RiverCourseInputNode.ManualRiverCourse>();
+
+                for (int b = 0; b < bodies.Length; b++)
+                {
+                    UCWaterBody body = bodies[b];
+                    if (body == null || body.kind != WaterBodyKind.River) continue;
+
+                    // Prefer the SOLVED course (with bed and depth) so the node can cut the same
+                    // channel the scene dig cuts. Fall back to the mask-only course.
+                    Vector2[] pts; float[] half; float[] bed; float[] dep;
+                    body.GatherCourseFromNodes();   // refreshes whether this river follows a procedural trench
+                    if (!body.FollowTrench &&
+                        body.TryGetSolvedCourse(node.fallbackHalfWidthMetres, out pts, out half, out bed, out dep))
+                        courses.Add(new RiverCourseInputNode.ManualRiverCourse
+                            { bodyId = body.GetEntityId().GetHashCode(), pointsXZ = pts, halfWidthM = half, bedY = bed, depthM = dep });
+                    else if (body.TryBakeWorldCourseXZ(node.fallbackHalfWidthMetres, out pts, out half))
+                        courses.Add(new RiverCourseInputNode.ManualRiverCourse { bodyId = body.GetEntityId().GetHashCode(), pointsXZ = pts, halfWidthM = half });
+                }
+
+                int before = node.CourseSignature();
+                node.SetManualCourses(courses.Count > 0 ? courses : null);
+
+                // FIX 2026-10-19: a pushed course on its own does not invalidate the node's cached
+                // result, so a river drawn or moved after the first bake never reached the mask.
+                if (node.CourseSignature() != before) node.MarkDirty();
+                pushed++;
+            }
+            return pushed;
+        }
+
+        /// <summary>
+        /// Pushes every spawned/placed still-water body's world footprint into the graph's Height
+        /// Output nodes (§A6), so the continental-rise guard raises dry sub-sea depressions that
+        /// are NOT lakes into plains while exempting the ground real lakes actually cover - the
+        /// fix for the "dry lake basin below sea level" artifact. Mirrors
+        /// <see cref="PushRiverCoursesToGraph"/>: the nodes are pure and cannot reach the scene,
+        /// so the footprints are handed in here, and a node with no lakes is cleared (null) so the
+        /// pass falls back to its own concavity heuristic. The ocean is deliberately excluded - it
+        /// is already the flood-fill mask the guard measures from. Returns how many nodes were
+        /// pushed to.
+        /// </summary>
+        public int PushLakeFootprintsToGraph(Graph graph)
+        {
+            return PushLakeFootprintsToGraph(graph, GetComponentsInChildren<UCWaterBody>(true));
+        }
+
+        // UC-T01-06/07: reuse the full footprint preparation for snapshots without changing authoring nodes.
+        private static int PushLakeFootprintsToGraph(Graph graph, UCWaterBody[] bodies)
+        {
+            if (graph == null || graph.nodes == null) return 0;
+            int pushed = 0;
+
+            for (int i = 0; i < graph.nodes.Count; i++)
+            {
+                // The River Network treats placed lakes as water too, so no trench is cut through one.
+                UniverseCreator.Nodes.Selectors.RiverNetworkNode net =
+                    graph.nodes[i] as UniverseCreator.Nodes.Selectors.RiverNetworkNode;
+                if (net != null)
+                {
+                    List<HeightOutputNode.LakeFootprint> netLakes = new List<HeightOutputNode.LakeFootprint>();
+                    for (int b = 0; b < bodies.Length; b++)
+                    {
+                        UCWaterBody lb = bodies[b];
+                        if (lb == null || !IsStillWaterKind(lb.kind)) continue;
+                        Vector2[] ring2; Bounds plan2;
+                        if (lb.TryGetWorldFootprint(out ring2, out plan2))
+                            netLakes.Add(new HeightOutputNode.LakeFootprint { bodyId = lb.GetEntityId().ToString(), ringXZ = ring2, planBounds = plan2,
+                                hasSurfaceLevel = true, surfaceMetres = lb.SurfaceWorldY() }); // UC-T03-07: snapshot the actual flat level with the named footprint.
+                    }
+                    if (net.SetLakeFootprints(netLakes.Count > 0 ? netLakes : null)) net.MarkDirty();
+                    pushed++;
+                    continue;
+                }
+
+                HeightOutputNode node = graph.nodes[i] as HeightOutputNode;
+                if (node == null) continue;
+
+                List<HeightOutputNode.LakeFootprint> footprints =
+                    new List<HeightOutputNode.LakeFootprint>();
+
+                for (int b = 0; b < bodies.Length; b++)
+                {
+                    UCWaterBody body = bodies[b];
+                    if (body == null) continue;
+
+                    // Standing water that fills a real basin. The ocean is excluded (it is the
+                    // flood-fill mask already); rivers own their own trench and are handled by
+                    // PushRiverCoursesToGraph, not here.
+                    if (!IsStillWaterKind(body.kind)) continue;
+
+                    Vector2[] ring;
+                    Bounds plan;
+                    if (body.TryGetWorldFootprint(out ring, out plan))
+                        footprints.Add(new HeightOutputNode.LakeFootprint { bodyId = body.GetEntityId().ToString(), ringXZ = ring, planBounds = plan,
+                            hasSurfaceLevel = true, surfaceMetres = body.SurfaceWorldY() }); // UC-T03-07: guard/network capture identical level provenance.
+                }
+
+                node.SetLakeFootprints(footprints.Count > 0 ? footprints : null);
+                pushed++;
+            }
+            return pushed;
+        }
+
+        /// <summary>
+        /// The still-water kinds the lake-footprint push keys on. ONE definition so the push
+        /// (<see cref="PushLakeFootprintsToGraph"/>) and any future reader can never disagree
+        /// about what counts as a lake. The ocean is deliberately NOT here - it is the flood-fill
+        /// mask the shore passes measure sea from - and rivers own their own trench via the
+        /// river-course push.
+        /// </summary>
+        internal static bool IsStillWaterKind(WaterBodyKind kind)
+        {
+            return kind == WaterBodyKind.Lake
+                || kind == WaterBodyKind.Pool
+                || kind == WaterBodyKind.Swamp;
         }
 
         /// <summary>
@@ -517,6 +735,23 @@ namespace UniverseCreator.TerrainSystem
         public static int CountSeaLevelReaders(Graph graph)
         {
             return WalkSeaLevelReaders(graph, false, 0f);
+        }
+
+        /// <summary>
+        /// Pushes a sea level into every reader in a graph, without needing a manager instance.
+        /// Returns how many nodes were touched.
+        /// </summary>
+        /// <remarks>
+        /// Static for the same reason <see cref="BakeRiverProfilesInGraph"/> is: it needs no
+        /// instance state, and it lets a caller (including the self-test) drive the REAL push
+        /// walk rather than a second copy of the type list. A test that reimplemented the walk
+        /// would pass while the shipped walk was broken, which is the failure this avoids.
+        /// <see cref="ApplyToGraph"/> remains the normal entry point - it supplies the manager's
+        /// own <c>nodeSeaLevel</c>, so sea level still has exactly one authority in a real bake.
+        /// </remarks>
+        public static int PushSeaLevelTo(Graph graph, float seaLevel)
+        {
+            return WalkSeaLevelReaders(graph, true, seaLevel);
         }
 
         private static int WalkSeaLevelReaders(Graph graph, bool write, float seaLevel)
@@ -605,6 +840,47 @@ namespace UniverseCreator.TerrainSystem
                 {
                     if (write) { shelf.seaLevel = seaLevel; shelf.MarkDirty(); }
                     touched++;
+                    continue;
+                }
+
+                // UC-T39.6c: the river mouth and the terrain terminal read the same
+                // waterline. Left out, a Push To Graph could move the ocean, beach and
+                // lakes to one sea while the network cut its outlets to another and
+                // Height Output floored dry land against a third.
+                RiverNetworkNode network = node as RiverNetworkNode;
+                if (network != null)
+                {
+                    if (write) { network.seaLevel = seaLevel; network.MarkDirty(); }
+                    touched++;
+                    continue;
+                }
+
+                HeightOutputNode heightOut = node as HeightOutputNode;
+                if (heightOut != null)
+                {
+                    if (write) { heightOut.seaLevel = seaLevel; heightOut.MarkDirty(); }
+                    touched++;
+                    continue;
+                }
+
+                // CTL-1: SCATTER reads the waterline too - shore clearance, the submerged
+                // rejection and the aquatic opt-in all measure against it, and until now it was a
+                // typed 0.35 per node that nothing kept in step with the real ocean. That is the
+                // "untextured shoreline" fault one layer up: plants placed against a waterline the
+                // water never reached.
+                //
+                // It joins THIS walk rather than getting a push of its own, so sea level keeps
+                // exactly one writer - a second pusher is how two numbers for one elevation start
+                // disagreeing again.
+                //
+                // Gated on autoSeaLevel: a node whose author typed a value is left alone, which is
+                // CTL-1's "an authored override still wins". New nodes opt in via OnCreatedFresh.
+                UniverseCreator.Nodes.Scatter.ScatterNodeBase scatter =
+                    node as UniverseCreator.Nodes.Scatter.ScatterNodeBase;
+                if (scatter != null && scatter.autoSeaLevel)
+                {
+                    if (write) { scatter.seaLevel = seaLevel; scatter.MarkDirty(); }
+                    touched++;
                 }
             }
 
@@ -631,6 +907,8 @@ namespace UniverseCreator.TerrainSystem
         public bool SyncSeaLevelFromOcean(UniverseCreatorObject uc)
         {
             if (uc == null || uc.maxHeightMeters <= 0f) return false;
+
+            PushSceneDataToGraph(uc.graph);   // always: courses must not wait for a sea-level change
 
             UCWaterBody ocean = FindOcean();
             if (ocean == null) return false;
@@ -671,6 +949,7 @@ namespace UniverseCreator.TerrainSystem
         public bool AdoptNodeSeaLevel(float fraction, Graph graph)
         {
             float clamped = Mathf.Clamp01(fraction);
+            PushSceneDataToGraph(graph);      // always: courses must not wait for a sea-level change
             if (Mathf.Abs(clamped - nodeSeaLevel) <= SeaLevelEpsilon) return false;
 
             nodeSeaLevel = clamped;
@@ -826,16 +1105,20 @@ namespace UniverseCreator.TerrainSystem
         ///    it. This is the user's rule: "if connected the number of rivers comes from
         ///    the hydrology node, same for the lake number".
         ///
-        /// 2. No spawner, but a water node reaching an Output - a River Network Trace,
-        ///    a River Fill, a Lake Fill, an Ocean Level. The graph has plainly asked for
-        ///    water, so it gets water, with the counts derived from the world's own size
-        ///    by the drainage math below rather than from a node that is not there. This
-        ///    is the other half of the same rule: "if the hydrology spawner node is not
-        ///    connected then they will use native math".
+        /// 2. No spawner, but a water node reaching an Output - a Lake Fill or an Ocean
+        ///    Level. The graph has plainly asked for water, so it gets water, with the
+        ///    counts derived from the world's own size by the drainage math below rather
+        ///    than from a node that is not there. This is the other half of the same
+        ///    rule: "if the hydrology spawner node is not connected then they will use
+        ///    native math".
         ///
-        ///    It is per kind, not all-or-nothing. A graph with only river nodes gets
-        ///    rivers and stays land-locked; one with an Ocean Level gets the sea. A
-        ///    world does not sprout a coastline because it was asked for a stream.
+        ///    (Rivers are authored by hand through the rebuilt River Spline body, not by
+        ///    this lake/ocean native-math fallback, so only Lake Fill and Ocean Level are
+        ///    tested below - a graph with neither stays dry here regardless of any river.)
+        ///
+        ///    It is per kind, not all-or-nothing. A graph with only a Lake Fill gets
+        ///    lakes and stays land-locked; one with an Ocean Level gets the sea. A
+        ///    world does not sprout a coastline because it was asked for a lake.
         ///
         /// 3. Neither. No procedural water, and the caller sweeps anything a
         ///    since-disconnected node left standing.
@@ -917,12 +1200,12 @@ namespace UniverseCreator.TerrainSystem
             // so the lake solve runs on the same grid the author's water nodes did.
             if (lakeFill != null)
             {
+                // Task 37: scene settlement resolves the same report key as the reached Lake Fill.
+                native.id = lakeFill.id;
                 native.drainageResolution = lakeFill.drainageResolution;
-            }
-
-            if (lakeFill != null)
-            {
                 native.minLakeDepth = lakeFill.minDepth;
+                native.minimumAreaSquareMetres = Mathf.Max(0f, lakeFill.minAreaSquareMetres);
+                native.lakeDistribution = lakeFill.lakeDistribution;
                 native.depthNormalise = lakeFill.depthNormalise;
                 native.shoreSoftness = lakeFill.shoreSoftness;
             }

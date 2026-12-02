@@ -78,6 +78,8 @@ namespace UniverseCreator.Editor.Inspectors
         /// <summary>Cached preset menu. The enum cannot change while the editor runs.</summary>
         private static GUIContent[] presetLabels;
         private static SpeciesPreset[] presetValues;
+        // UC-T06-16: cache existing preset metadata once, not during every inspector repaint.
+        private static Dictionary<SpeciesPreset, LifeForm> presetForms;
 
         /// <summary>
         /// Draws the foldout for one prototype.
@@ -86,11 +88,10 @@ namespace UniverseCreator.Editor.Inspectors
         /// path, the undo target and the relief the altitude curve spans.</param>
         /// <param name="eco">The envelope as a live object, for the preview and the
         /// preset checksum - the physics reads values, not properties.</param>
-        /// <param name="prefab">The prototype's prefab, or null. Only the thumbnail
-        /// uses it, so a missing prefab costs the thumbnail and nothing else.</param>
+        /// <param name="source">The prototype's persistent prefab/model or detail billboard texture, or null for an empty thumbnail.</param>
         /// <param name="veg">The world's vegetation manager, resolved once by the
         /// caller. Null is normal and disables the preview and the count.</param>
-        public static void Draw(UniverseCreatorObject world, EcoEnvelope eco, GameObject prefab,
+        public static void Draw(UniverseCreatorObject world, EcoEnvelope eco, UnityEngine.Object source,
                                 UCScatterKind kind, int index, UCVegetationSystemManager veg)
         {
             if (world == null || eco == null) return;
@@ -101,7 +102,7 @@ namespace UniverseCreator.Editor.Inspectors
             // ---- header row, always drawn ------------------------------------
             EditorGUILayout.BeginHorizontal();
 
-            bool nowOpen = EditorGUILayout.Foldout(open, Title(eco, index), true);
+            bool nowOpen = EditorGUILayout.Foldout(open, Title(eco, index, kind), true);
 
             GUILayout.FlexibleSpace();
             DrawCountBadge(veg, kind, index);
@@ -121,7 +122,7 @@ namespace UniverseCreator.Editor.Inspectors
             // per open foldout per repaint would accumulate until a finaliser ran,
             // which on an inspector that repaints continuously is not soon enough.
             using (SerializedObject so = new SerializedObject(world))
-                DrawOpen(so, world, eco, prefab, kind, index, veg);
+                DrawOpen(so, world, eco, source, kind, index, veg);
         }
 
         /// <summary>
@@ -129,7 +130,7 @@ namespace UniverseCreator.Editor.Inspectors
         /// without indenting every line below inside a using block.
         /// </summary>
         private static void DrawOpen(SerializedObject so, UniverseCreatorObject world,
-                                     EcoEnvelope eco, GameObject prefab,
+                                     EcoEnvelope eco, UnityEngine.Object source,
                                      UCScatterKind kind, int index,
                                      UCVegetationSystemManager veg)
         {
@@ -147,11 +148,11 @@ namespace UniverseCreator.Editor.Inspectors
 
             // ---- identity ----------------------------------------------------
             EditorGUILayout.BeginHorizontal();
-            DrawThumbnail(prefab);
+            DrawThumbnail(source);
 
             EditorGUILayout.BeginVertical();
             DrawIfPresent(ecoProp, "displayName");
-            DrawPresetRow(world, eco);
+            DrawPresetRow(world, eco, kind); // UC-T06-16: the picker follows the actual prototype kind.
             DrawIfPresent(ecoProp, "weight");
             DrawIfPresent(ecoProp, "enabled");
             EditorGUILayout.EndVertical();
@@ -164,7 +165,7 @@ namespace UniverseCreator.Editor.Inspectors
 
             // ---- the envelope ------------------------------------------------
             EditorGUILayout.Space(2f);
-            DrawEnvelopeFields(ecoProp);
+            DrawEnvelopeFields(ecoProp, kind);
 
             EditorGUI.indentLevel--;
             EditorGUILayout.Space(3f);
@@ -209,11 +210,16 @@ namespace UniverseCreator.Editor.Inspectors
         //  Header
         // ---------------------------------------------------------------------
 
-        private static string Title(EcoEnvelope eco, int index)
+        private static string Title(EcoEnvelope eco, int index, UCScatterKind kind)
         {
+            // DEF-4: a rock has a NAME, not a species. "Species 3" on a boulder is the
+            // first thing an author reads in the list, and it is what made the whole
+            // channel look like it had been mistaken for a plant.
+            string fallback = IsDeposit(kind) ? "Material " + index : "Species " + index;
+
             string name = !string.IsNullOrEmpty(eco.displayName)
                         ? eco.displayName
-                        : "Species " + index;
+                        : fallback;
 
             // Worth seeing without opening the foldout: a disabled species scores
             // zero everywhere and looks like a broken envelope from the outside.
@@ -250,7 +256,7 @@ namespace UniverseCreator.Editor.Inspectors
             GUILayout.Label(count.ToString("N0") + " placed", style, GUILayout.Width(BadgeWidth));
         }
 
-        private static void DrawThumbnail(GameObject prefab)
+        private static void DrawThumbnail(UnityEngine.Object source)
         {
             Rect box = GUILayoutUtility.GetRect(ThumbSize, ThumbSize,
                                                 GUILayout.Width(ThumbSize),
@@ -258,7 +264,7 @@ namespace UniverseCreator.Editor.Inspectors
 
             if (Event.current.type != EventType.Repaint) return;
 
-            if (prefab == null)
+            if (source == null)
             {
                 EditorGUI.DrawRect(box, new Color(0.55f, 0.22f, 0.20f, 0.35f));
                 GUI.Label(box, " none", EditorStyles.miniLabel);
@@ -268,8 +274,9 @@ namespace UniverseCreator.Editor.Inspectors
             // The rendered preview once it is ready, the type icon until then.
             // GetAssetPreview builds asynchronously and returns null on the first
             // repaint after a selection change, which would leave a blank hole.
-            Texture2D shot = AssetPreview.GetAssetPreview(prefab);
-            if (shot == null) shot = AssetPreview.GetMiniThumbnail(prefab);
+            Texture2D shot = source as Texture2D;
+            if (shot == null) shot = AssetPreview.GetAssetPreview(source);
+            if (shot == null) shot = AssetPreview.GetMiniThumbnail(source);
 
             if (shot != null) GUI.DrawTexture(box, shot, ScaleMode.ScaleToFit);
         }
@@ -285,11 +292,11 @@ namespace UniverseCreator.Editor.Inspectors
         /// LOD bias does not make a spruce claim to be a modified spruce.
         /// SpeciesPresets owns that decision; this row only reports it.
         /// </summary>
-        private static void DrawPresetRow(UniverseCreatorObject world, EcoEnvelope eco)
+        private static void DrawPresetRow(UniverseCreatorObject world, EcoEnvelope eco, UCScatterKind kind)
         {
             EditorGUILayout.BeginHorizontal();
 
-            EditorGUILayout.LabelField("Preset",
+            EditorGUILayout.LabelField(IsDeposit(kind) ? "Material Preset" : "Species Preset",
                 GUILayout.Width(Mathf.Max(40f, EditorGUIUtility.labelWidth - 4f)));
 
             string label;
@@ -305,12 +312,12 @@ namespace UniverseCreator.Editor.Inspectors
             }
 
             if (EditorGUILayout.DropdownButton(new GUIContent(label), FocusType.Keyboard))
-                ShowPresetMenu(world, eco);
+                ShowPresetMenu(world, eco, kind);
 
             EditorGUILayout.EndHorizontal();
         }
 
-        private static void ShowPresetMenu(UniverseCreatorObject world, EcoEnvelope eco)
+        private static void ShowPresetMenu(UniverseCreatorObject world, EcoEnvelope eco, UCScatterKind kind)
         {
             BuildPresetTable();
 
@@ -319,6 +326,7 @@ namespace UniverseCreator.Editor.Inspectors
             for (int i = 0; i < presetValues.Length; i++)
             {
                 SpeciesPreset preset = presetValues[i];
+                if (!IsPresetCompatible(kind, preset)) continue;
 
                 bool on = !string.IsNullOrEmpty(eco.presetName)
                        && eco.presetName == SpeciesPresets.DisplayName(preset);
@@ -375,11 +383,21 @@ namespace UniverseCreator.Editor.Inspectors
 
             List<SpeciesPreset> values = new List<SpeciesPreset>(raw.Length);
             List<GUIContent> labels = new List<GUIContent>(raw.Length);
+            presetForms = new Dictionary<SpeciesPreset, LifeForm>(raw.Length);
 
             for (int i = 0; i < raw.Length; i++)
             {
                 SpeciesPreset p = (SpeciesPreset)raw.GetValue(i);
                 if (p == SpeciesPreset.None) continue;
+
+                // UC-T06-16: the existing definitions own classification; do not duplicate a preset taxonomy.
+                EcoEnvelope definition = new EcoEnvelope();
+                if (!SpeciesPresets.Apply(definition, p))
+                {
+                    Debug.LogWarning("Universe Creator: preset has no usable definition: " + p);
+                    continue;
+                }
+                presetForms.Add(p, definition.lifeForm);
 
                 values.Add(p);
                 labels.Add(new GUIContent(
@@ -389,6 +407,28 @@ namespace UniverseCreator.Editor.Inspectors
 
             presetValues = values.ToArray();
             presetLabels = labels.ToArray();
+        }
+
+        /// <summary>UC-T06-16: filters built-in preset recommendations by the prototype's placement kind.</summary>
+        /// <param name="kind">Tree, shrub, detail or object library; unknown values are rejected.</param>
+        /// <param name="preset">Existing preset definition; None and unknown values are rejected.</param>
+        /// <returns>True when the preset's life form belongs in this kind's picker.</returns>
+        /// <remarks>Editor main thread. Does not modify an authored/custom envelope or restrict its runtime use.</remarks>
+        internal static bool IsPresetCompatible(UCScatterKind kind, SpeciesPreset preset)
+        {
+            BuildPresetTable();
+            LifeForm form;
+            if (!presetForms.TryGetValue(preset, out form)) return false;
+            switch (kind)
+            {
+                case UCScatterKind.Tree: return form == LifeForm.Tree || form == LifeForm.Palm;
+                case UCScatterKind.Shrub: return form == LifeForm.Shrub || form == LifeForm.Succulent;
+                case UCScatterKind.Detail:
+                    return form == LifeForm.Herb || form == LifeForm.Graminoid || form == LifeForm.Fern
+                        || form == LifeForm.Moss || form == LifeForm.Lichen || form == LifeForm.Aquatic;
+                case UCScatterKind.Object: return form == LifeForm.Abiotic;
+                default: return false;
+            }
         }
 
         // ---------------------------------------------------------------------
@@ -417,12 +457,119 @@ namespace UniverseCreator.Editor.Inspectors
         // ---------------------------------------------------------------------
 
         /// <summary>
+        /// DEF-4. The fields a NON-LIVING deposit actually has.
+        ///
+        /// A rock is not a plant, and the author was blunt about it: *"the rock still has
+        /// species … for the rock have no species … props and rock please not same"*. It had
+        /// species, a treeline, drought tolerance, a leaf-drop month and a fire response,
+        /// because <see cref="DrawEnvelopeFields"/> walks every serialized field on
+        /// EcoEnvelope - which is exactly right for a tree and absurd for a stone.
+        ///
+        /// THE SHARED ENVELOPE IS NOT THE BUG. ScatterPrototypeLibrary's own comment says why
+        /// stone carries one: *"Stones and deadfall are not alive, but they are still placed by
+        /// process: a talus block belongs below a slope past its angle of repose, and river
+        /// cobble belongs where water runs."* And ObjectPrototypeDef.eco's tooltip names the
+        /// conditions precisely - *"the slope, flow, salt and altitude conditions that put loose
+        /// material here rather than somewhere else."* So the data model stays and only the
+        /// PRESENTATION changes. Splitting the schema would break serialization on every
+        /// existing world to gain nothing.
+        ///
+        /// WHY THIS IS AN EXPLICIT LIST AND NOT A FILTER
+        /// ---------------------------------------------
+        /// The living path iterates on purpose, so a biological field added tomorrow appears
+        /// with no edit here. For a deposit that property is the fault, not the feature: a new
+        /// biological field must NEVER auto-appear on stone. An allow-list is the only shape
+        /// that holds that line, and the gate pins it against the biological groups by name.
+        ///
+        /// The four groups kept map one-to-one onto that tooltip:
+        ///   flow     - the topographic wetness pair from C, and nothing else from C. The rest
+        ///              of C is plant physiology: soil moisture, rainfall, aridity, drought.
+        ///   salt     - all of D, including tide and submerged depth: intertidal boulders and
+        ///              river cobble are real deposits.
+        ///   slope    - all of E, altitude and aspect included; a talus fan has an aspect.
+        ///   altitude - also E.
+        /// plus J (rendering and budget) and K (biome), which are mechanical rather than
+        /// biological - a boulder has a collider policy, an LOD bias and a biome it belongs to.
+        /// </summary>
+        private static readonly HashSet<string> DepositFields = new HashSet<string>
+        {
+            // C - the flow part only
+            "twiOptimum", "twiTolerance",
+
+            // D - shorelines, salt, tide
+            "distanceToWaterMinM", "distanceToWaterMaxM", "saltTolerance",
+            "tidalZone", "submergedDepthRangeM",
+
+            // E - terrain
+            "useAbsoluteAltitude", "minAltitudeM", "maxAltitudeM",
+            "slopeOptimumDeg", "slopeToleranceDeg",
+            "aspectPreferenceDeg", "aspectStrength",
+
+            // J - rendering and budget
+            "instancingPolicy", "colliderPolicy", "billboardStartM",
+            "shadowCastDistanceM", "cullDistanceM", "maxPerChunk",
+            "lodBias", "detailDensityScale",
+
+            // K - biome
+            "allowedBiomes", "perBiomeWeight"
+        };
+
+        /// <summary>
+        /// Whether this prototype kind is a non-living deposit rather than a plant. Objects
+        /// are stones, deadfall and clutter props; the other three channels are vegetation.
+        /// </summary>
+        public static bool IsDeposit(UCScatterKind kind)
+        {
+            return kind == UCScatterKind.Object;
+        }
+
+        /// <summary>
+        /// DEF-4. Whether a deposit's inspector draws this envelope field. Public so a gate can
+        /// pin the allow-list without standing up an inspector, and so the list has exactly one
+        /// reader - the drawer below calls this too rather than testing the set directly.
+        /// </summary>
+        public static bool DepositDrawsField(string fieldName)
+        {
+            return !string.IsNullOrEmpty(fieldName) && DepositFields.Contains(fieldName);
+        }
+
+        // UC-T06-16: native detail grids use prototype metre dimensions and seasonal height, never woody allometry or trunk collisions.
+        private static readonly HashSet<string> WoodyStructureFields = new HashSet<string> {
+            "matureHeightM", "dbhRangeM", "crownAllometryA", "crownAllometryB", "rootPlateRadiusM", "trunkFlexibility", "selfThinningK" };
+
+        /// <summary>Routes shared saved envelope fields to their actual category consumer without converting or clearing hidden values.</summary>
+        /// <param name="kind">Tree/shrub, native detail or generic/deposit category.</param>
+        /// <param name="fieldName">Exact serialized envelope field name; empty names are hidden.</param>
+        /// <returns>Whether the category's existing inspector exposes the field; native details keep habitat/season/appearance controls.</returns>
+        internal static bool CategoryDrawsField(UCScatterKind kind, string fieldName)
+        {
+            if (string.IsNullOrEmpty(fieldName)) return false;
+            if (IsDeposit(kind)) return DepositDrawsField(fieldName);
+            return kind != UCScatterKind.Detail || !WoodyStructureFields.Contains(fieldName);
+        }
+
+        /// <summary>
         /// Every remaining serialised field on the envelope, in declaration order,
         /// with its own tooltips and headers. Iterated rather than listed - see the
-        /// file header on why that is the point.
+        /// file header on why that is the point - EXCEPT for a deposit, where the
+        /// iteration is replaced by <see cref="DepositFields"/> (DEF-4).
         /// </summary>
-        private static void DrawEnvelopeFields(SerializedProperty ecoProp)
+        private static void DrawEnvelopeFields(SerializedProperty ecoProp, UCScatterKind kind)
         {
+            bool deposit = IsDeposit(kind);
+            if (kind == UCScatterKind.Detail)
+                EditorGUILayout.HelpBox("Grass/detail dimensions and coverage are authored above in metres and instances/m². Habitat, shade and seasonal appearance stay here; woody trunk/crown allometry remains saved and hidden.", MessageType.None); // UC-T06-16: explain effective category owners.
+
+            if (deposit)
+            {
+                EditorGUILayout.HelpBox(
+                    "This is loose material, not a plant, so it shows only what decides where a "
+                  + "deposit forms: slope and aspect, altitude, water and salt, and how water "
+                  + "collects. Climate tolerance, light competition, growth form, fire and the "
+                  + "seasons are a plant's business and are hidden here.",
+                    MessageType.None);
+            }
+
             SerializedProperty it = ecoProp.Copy();
             SerializedProperty end = ecoProp.GetEndProperty();
 
@@ -436,6 +583,9 @@ namespace UniverseCreator.Editor.Inspectors
                 enterChildren = false;
 
                 if (AlreadyDrawn(it.name)) continue;
+
+                // DEF-4: a deposit draws only what a deposit has.
+                if (!CategoryDrawsField(kind, it.name)) continue; // UC-T06-16: category dispatch is shared with the registered serialized-form checks.
 
                 EditorGUILayout.PropertyField(it, true);
             }

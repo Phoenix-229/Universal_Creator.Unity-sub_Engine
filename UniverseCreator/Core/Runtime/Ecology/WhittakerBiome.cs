@@ -125,6 +125,28 @@ namespace UniverseCreator.Ecology
         }
 
         /// <summary>
+        /// BIO-1 / BIO-8: 0-1 "how much of a transition is this climate point". Zero deep inside a
+        /// biome, rising toward 1 as the point nears Whittaker class breaks, measured by how many of
+        /// the four climate-neighbours one ecotone-band away fall in a DIFFERENT class. This turns the
+        /// hard index into a graded membership the splat/scatter can soft-blend against, and it reuses
+        /// the SAME <see cref="Classify"/> thresholds (no second lookup to drift). <paramref name="climateBand"/>
+        /// is the ecotone half-width in climate units (<see cref="EcoConstants.EcotoneBiomeClimateBand"/>).
+        /// </summary>
+        public static float BoundaryBlend(float temperature, float moisture, float iceThreshold, float climateBand)
+        {
+            int primary = Classify(temperature, moisture, iceThreshold);
+            float d = Mathf.Max(1e-4f, climateBand);
+
+            int differ = 0;
+            if (Classify(temperature - d, moisture, iceThreshold) != primary) differ++;
+            if (Classify(temperature + d, moisture, iceThreshold) != primary) differ++;
+            if (Classify(temperature, moisture - d, iceThreshold) != primary) differ++;
+            if (Classify(temperature, moisture + d, iceThreshold) != primary) differ++;
+
+            return differ * 0.25f;
+        }
+
+        /// <summary>
         /// A biome index as the 0-1 value a Matrix carries it as.
         /// </summary>
         public static float Encode(int index)

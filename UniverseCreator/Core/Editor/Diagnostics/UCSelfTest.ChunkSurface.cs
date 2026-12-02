@@ -14,11 +14,16 @@
 //  punches a scar through a re-run. Two failures make that promise silently
 //  false, and neither is a compile error:
 //
-//    * captureManualEditsOnRegenerate shipping false while its doc-comment argues
-//      "On by default: losing sculpting work to a background regeneration is the
-//      worse failure". A default that contradicts its own stated intent is the
-//      kind of thing that gets flipped back by a careless merge, so it is pinned
-//      here rather than trusted to a comment.
+//    * captureManualEditsOnRegenerate shipping ON. It used to be pinned on, and
+//      the argument was its own doc-comment: "losing sculpting work to a
+//      background regeneration is the worse failure". That holds only while a
+//      HUMAN is the only writer of the heightfield. With a road or plugin also
+//      writing it, capture cannot tell a cut from a brush stroke - both are just
+//      "the terrain differs from what UC wrote" - so ON meant the first
+//      regeneration after a road bake recorded the cut as an author sculpt and
+//      every later one re-applied it, permanently and silently. DEF-1 flipped the
+//      default OFF and flipped this check with it; it is pinned here so a careless
+//      merge cannot quietly restore the old behaviour.
 //    * The override layer recording float noise from the TerrainData round-trip
 //      as if it were a sculpt, which would freeze the whole chunk against the
 //      graph - a divergent copy of the surface wearing an edit's clothes.
@@ -126,15 +131,30 @@ namespace UniverseCreator.Editor.Diagnostics
                   "CaptureDifference recorded " + noiseCaptured + " samples of sub-threshold "
                   + "noise - a round-trip through TerrainData would freeze the whole chunk");
 
-            // --- the capture funnel must ship on, matching its own documentation ---
+            // --- DEF-1: the capture funnel must ship OFF, and this check was INVERTED ---
+            // It used to assert the flag ships ON, quoting the field's own comment that
+            // losing a sculpt to a background regeneration is the worse failure. That was
+            // right while a human was the only writer of the heightfield. It is wrong now:
+            // capture diffs the live terrain against what UC last wrote, so a road's cut is
+            // indistinguishable from a brush stroke, and shipping ON meant the first
+            // regeneration after a road bake recorded that cut as an author sculpt and every
+            // later regeneration re-applied it. The terrain stopped tracking the graph, the
+            // original could not be recovered, and nobody had pressed Capture.
+            //
+            // The author hit exactly that and ruled on it: "if the nodes change or any shift,
+            // no need to retain the terrain", "all must be all regenerated again". So the
+            // default flipped and this gate flipped with it, deliberately and in the same
+            // edit - a gate left pinning the old value would have failed and read as a
+            // regression rather than as the decision it is.
             GameObject probe = new GameObject("UC_SelfTest_CaptureDefaultProbe");
             try
             {
                 UniverseCreatorObject owner = probe.AddComponent<UniverseCreatorObject>();
-                Check(owner.captureManualEditsOnRegenerate,
-                      "UniverseCreatorObject.captureManualEditsOnRegenerate ships OFF, but its "
-                      + "own comment says on by default because losing a sculpt to a background "
-                      + "regeneration is the worse failure - the default contradicts the doc");
+                Check(!owner.captureManualEditsOnRegenerate,
+                      "DEF-1: UniverseCreatorObject.captureManualEditsOnRegenerate must ship "
+                      + "OFF. On, it cannot tell a road's cut from a hand sculpt, so the first "
+                      + "regeneration bakes the cut in as an author edit and the terrain stops "
+                      + "responding to the graph for ever. Capture is an explicit button now.");
             }
             finally
             {

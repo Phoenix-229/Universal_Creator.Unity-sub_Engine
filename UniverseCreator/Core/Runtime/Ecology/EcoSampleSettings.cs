@@ -44,6 +44,7 @@ namespace UniverseCreator.Ecology
     /// The resolved, thread-safe snapshot of a world's ecology settings. Produced
     /// by UCVegetationSystemManager.ResolveSettings on the main thread.
     /// </summary>
+    [System.Serializable] // UC-T01-07: include all captured settings in ecology dependency fingerprints.
     public struct EcoSampleSettings
     {
         // ---- Determinism -------------------------------------------------------
@@ -217,6 +218,40 @@ namespace UniverseCreator.Ecology
 
         /// <summary>Wind-exposed sites dwarf a species rather than removing it.</summary>
         public bool krummholz;
+
+        // ---- Age structure -----------------------------------------------------
+
+        /// <summary>
+        /// 0-1. 0 leaves every plant at its mature size (one age — the synthetic look the
+        /// author reported). Above 0, each instance takes an age drawn from a reverse-J
+        /// structure (many young, few old) applied as a size multiplier, so a stand reads
+        /// as generations rather than a single planting. The single-pass stand-in for
+        /// Unreal's Num-Steps growth simulation (§4O item 4).
+        /// </summary>
+        public float ageSizeVariation;
+
+        /// <summary>0-1 size of the youngest seedling relative to mature, when age varies.</summary>
+        public float seedlingSizeFraction;
+
+        /// <summary>
+        /// VEG-8 anti-repeat. Metres: when &gt; 0 (and mixed stands are on) the species chosen at a
+        /// site is biased AGAINST whatever was just placed within this radius, so adjacent instances
+        /// vary instead of running the same species slot-for-slot. 0 (default) = independent per-site
+        /// pick, exactly as before.
+        /// </summary>
+        public float antiRepeatRadiusM;
+
+        /// <summary>0-1 how hard a just-placed neighbour's species is penalised at the next site.</summary>
+        public float antiRepeatStrength;
+
+        /// <summary>
+        /// Opt-in (default off). When set, the scatter pass asserts bare ground where a
+        /// named cause removes it - permanent snow, scree above the slope limit, a saline
+        /// pan, a scoured channel or crest, a burn scar - instead of letting density merely
+        /// fade. It is what gives a mountaintop a snowline you can point at rather than a
+        /// soft thinning (V-24, BareGround). Off leaves every existing world unchanged.
+        /// </summary>
+        public bool assertBareGround;
 
         // ---- Hard gates from the shipped placement rules -----------------------
 

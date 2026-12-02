@@ -86,6 +86,13 @@ namespace UniverseCreator.Editor.Diagnostics
             // Unity's and compete for the same depth prepass).
             ConfigureAmbientOcclusion(renderer, log);
 
+            // LIGHT-WIRE4: the module's own screen-space features go live by being REGISTERED
+            // on this renderer (not by a C# reference) - contact shadows, screen-space GI and
+            // reflections. Idempotent: an existing instance of each is reused, never duplicated.
+            // Each feature self-gates by tier at runtime, so registering them here is the whole
+            // go-live step; they draw nothing on a tier that does not ask for them.
+            ConfigureUCRenderFeatures(renderer, log);
+
             // ---- pipeline asset ----
             var pipeline = AssetDatabase.LoadAssetAtPath<UniversalRenderPipelineAsset>(PipelinePath);
             if (pipeline == null)
@@ -294,6 +301,67 @@ namespace UniverseCreator.Editor.Diagnostics
                 log.AppendLine("SSAO: configuration failed (" + e.Message + ")");
             }
         }
+
+#if UC_URP
+        /// <summary>
+        /// Register the module's three screen-space render features on the renderer (LIGHT-WIRE4):
+        /// contact shadows, screen-space GI and reflections. Idempotent - each type is added once
+        /// and reused thereafter - so running setup twice never duplicates a feature. Returns how
+        /// many were newly added. Each feature self-gates by tier at runtime; registration is what
+        /// makes it available at all. Guarded by UC_URP, since the feature types only exist then.
+        /// </summary>
+        public static int ConfigureUCRenderFeatures(UniversalRendererData renderer, System.Text.StringBuilder log)
+        {
+            if (renderer == null) { if (log != null) log.AppendLine("UC features: no renderer"); return 0; }
+            int added = 0;
+            added += EnsureUCFeature(renderer, typeof(UniverseCreator.TerrainSystem.Lighting.ContactShadowFeature), "UC Contact Shadows", log) ? 1 : 0;
+            added += EnsureUCFeature(renderer, typeof(UniverseCreator.TerrainSystem.Lighting.ScreenSpaceGIFeature), "UC Screen Space GI", log) ? 1 : 0;
+            added += EnsureUCFeature(renderer, typeof(UniverseCreator.TerrainSystem.Lighting.ScreenSpaceReflectionFeature), "UC Screen Space Reflections", log) ? 1 : 0;
+            added += EnsureUCFeature(renderer, typeof(UniverseCreator.TerrainSystem.Lighting.SunShaftsFeature), "UC Sun Shafts", log) ? 1 : 0;
+            if (added > 0) { EditorUtility.SetDirty(renderer); AssetDatabase.SaveAssets(); }
+            return added;
+        }
+
+        // Add one UC feature to the renderer if an instance of its type is not already present.
+        // Returns true only when a new one was added, so the caller can count and stay idempotent.
+        // Mirrors FindOrAddFeature's list/id-map growth exactly - the two serialized arrays must
+        // grow together or URP flags the renderer out of sync.
+        private static bool EnsureUCFeature(UniversalRendererData renderer, System.Type featureType,
+                                            string displayName, System.Text.StringBuilder log)
+        {
+            if (featureType == null) { if (log != null) log.AppendLine(displayName + ": type not found (skipped)"); return false; }
+            for (int i = 0; i < renderer.rendererFeatures.Count; i++)
+            {
+                var f = renderer.rendererFeatures[i];
+                if (f != null && featureType.IsInstanceOfType(f)) { if (log != null) log.AppendLine(displayName + ": reused existing"); return false; }
+            }
+
+            var feature = (ScriptableRendererFeature)ScriptableObject.CreateInstance(featureType);
+            feature.name = displayName;
+            AssetDatabase.AddObjectToAsset(feature, renderer);
+
+            var so = new SerializedObject(renderer);
+            SerializedProperty list = so.FindProperty("m_RendererFeatures");
+            SerializedProperty map = so.FindProperty("m_RendererFeatureMap");
+            if (list == null || map == null) { if (log != null) log.AppendLine(displayName + ": renderer feature arrays not found"); return false; }
+
+            int idx = list.arraySize;
+            list.InsertArrayElementAtIndex(idx);
+            list.GetArrayElementAtIndex(idx).objectReferenceValue = feature;
+            map.InsertArrayElementAtIndex(idx);
+            if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(feature, out string _, out long localId))
+                map.GetArrayElementAtIndex(idx).longValue = localId;
+            so.ApplyModifiedPropertiesWithoutUndo();
+            if (log != null) log.AppendLine(displayName + ": added to the renderer");
+            return true;
+        }
+#else
+        public static int ConfigureUCRenderFeatures(UniversalRendererData renderer, System.Text.StringBuilder log)
+        {
+            if (log != null) log.AppendLine("UC features: UC_URP not defined, skipped");
+            return 0;
+        }
+#endif
 
         // Return the renderer's SSAO feature, adding one as a sub-asset if none exists.
         // The feature list and its id map are two serialized arrays that must grow

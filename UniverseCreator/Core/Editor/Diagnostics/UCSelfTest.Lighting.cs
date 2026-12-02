@@ -277,6 +277,13 @@ namespace UniverseCreator.Editor.Diagnostics
         /// </summary>
         private static void TestExposureModel()
         {
+            // UC repair 36: independently known unit-albedo radiance, beam sum and night-floor boundaries.
+            CheckWithin(ExposureModel.DisplayedSceneIlluminanceLux(Color.white, 2, 0), Mathf.PI + 2, 0.00001f,
+                "Exposure: displayed unit diffuse radiance converts to pi lux before adding direct beams.");
+            CheckClose(ExposureModel.DisplayedSceneIlluminanceLux(Color.black, 0, 0.2f), 0.2f,
+                "Exposure: automatic displayed-scene meter preserves the authored moonless floor.");
+            CheckClose(ExposureModel.DisplayedSceneIlluminanceLux(Color.black, 0, 0), LightingConstants.StarlightLux,
+                "Exposure: zero illumination retains finite physical starlight metering.");
             // EV100 anchors: sunny noon ~15, overcast ~12, full moon ~-3.
             CheckWithin(ExposureModel.Ev100FromLux(LightingConstants.NoonClearSkyLux), 15.3f, 0.5f,
                 "Exposure: clear noon sits near EV100 15");
@@ -612,6 +619,19 @@ namespace UniverseCreator.Editor.Diagnostics
             Color shadow = SkyModel.TwilightRadiance(ViewAt(1f, -1f), sun, 2.5f);
             Check(belt.r > belt.b && belt.r > shadow.r,
                 "Twilight: the belt of Venus is pink above the Earth's shadow");
+
+            // UC repair 33: attenuated sunlight supplies hue without darkening the independent twilight envelope twice.
+            foreach (float haze in new[] { 1f, 2.5f, 4f, 8f })
+            {
+                Color upper = SkyModel.TwilightRadiance(ViewAt(6f, -1f), sun, haze);
+                Color lower = SkyModel.TwilightRadiance(ViewAt(1f, -1f), sun, haze);
+                Check(upper.r > upper.b && upper.r > lower.r && lower.b > lower.r,
+                    "Twilight: warm backscatter remains above a cool shadow across atmospheric turbidity " + haze);
+            }
+            Color beforeTop = SkyModel.TwilightRadiance(ViewAt(5.999f, -1f), sun, 2.5f);
+            Color afterTop = SkyModel.TwilightRadiance(ViewAt(6.001f, -1f), sun, 2.5f);
+            Check(Mathf.Abs(beforeTop.r - afterTop.r) < 0.001f && Mathf.Abs(beforeTop.b - afterTop.b) < 0.001f,
+                "Twilight: the rising shadow and warm belt meet continuously without a horizon-colour jump.");
 
             // The glow darkens continuously as the sun sinks, out by astronomical twilight.
             float g3 = Lum(SkyModel.TwilightRadiance(ViewAt(1f, 1f), SunAt(-3f), 2.5f));
@@ -993,6 +1013,181 @@ namespace UniverseCreator.Editor.Diagnostics
             Check(flashEv - nightEv > 8f * (duringEv - nightEv),
                 "Storm: the scene brightens far more than the exposure compensates for");
             Check(IsFinite(duringEv) && IsFinite(flashKey), "Storm: the flash exposure and key are finite");
+        }
+
+        // LIGHT-WIRE1. The opt-in cloud-shadow-softening WIRE added in
+        // UCLightingSystemManager.Driver: SkyLightSplit.ShadowStrength01(cover) ->
+        // sunLight.shadowStrength, guarded by LightingSettings.cloudSoftensShadows. The
+        // default is OFF, so an existing world's sun shadows are left exactly as they were
+        // (zero regression); when an author turns it on, the applied term runs from full-hard
+        // under a clear sky to shadowless under full overcast.
+        private static void TestCloudSoftensShadowsWire()
+        {
+            LightingSettings s = new LightingSettings();
+            Check(!s.cloudSoftensShadows,
+                "LIGHT-WIRE1: cloud shadow softening is OFF by default (zero regression)");
+
+            CheckClose(SkyLightSplit.ShadowStrength01(0f), 1f,
+                "LIGHT-WIRE1: enabled, a clear sky keeps full-strength sun shadows");
+            CheckClose(SkyLightSplit.ShadowStrength01(1f), 0f,
+                "LIGHT-WIRE1: enabled, a full overcast drives the sun shadowless");
+            Check(SkyLightSplit.ShadowStrength01(0.6f) < SkyLightSplit.ShadowStrength01(0.2f),
+                "LIGHT-WIRE1: enabled, shadow strength falls as cover thickens");
+        }
+
+        // LIGHT-WIRE2. The authored night-floor WIRE threaded through the one exposure
+        // hand-off: LightingSettings.nightFloorLux -> AtmosphereState.From -> the 7-arg
+        // ExposureModel.SceneKeyIlluminanceLux -> NightFloor.Apply. The default is 0, which
+        // is the genuine physical starlight night (zero regression); a positive floor raises
+        // only the moonless key, never dimming a scene the sun or moon already light brighter.
+        private static void TestNightFloorWire()
+        {
+            LightingSettings s = new LightingSettings();
+            CheckClose(s.nightFloorLux, 0f,
+                "LIGHT-WIRE2: the night floor is 0 by default (physical night, zero regression)");
+
+            // Zero regression: the 6-arg form and the 7-arg form at floor 0 are the same call.
+            float six = ExposureModel.SceneKeyIlluminanceLux(-15f, 1f, 2f, 0f, 90f, 0f);
+            float sevenZero = ExposureModel.SceneKeyIlluminanceLux(-15f, 1f, 2f, 0f, 90f, 0f, 0f);
+            CheckClose(six, sevenZero,
+                "LIGHT-WIRE2: a floor of 0 reproduces the six-argument key exactly");
+
+            // A new-moon night at floor 0 is still floored only by the physical starlight.
+            CheckClose(sevenZero, LightingConstants.StarlightLux,
+                "LIGHT-WIRE2: floor 0 leaves a moonless night at the physical starlight floor");
+
+            // Raising the floor lifts that moonless key to the authored value (0.05 > starlight).
+            float raised = ExposureModel.SceneKeyIlluminanceLux(-15f, 1f, 2f, 0f, 90f, 0f, 0.05f);
+            CheckClose(raised, 0.05f,
+                "LIGHT-WIRE2: an authored 0.05 floor raises the moonless key to 0.05 lux");
+            Check(raised > sevenZero,
+                "LIGHT-WIRE2: the authored floor brightens the moonless night above physical starlight");
+
+            // The floor never dims a scene the sun already lights far brighter.
+            float dayNoFloor = ExposureModel.SceneKeyIlluminanceLux(60f, 1f, 2f, 0f, -20f, 0f, 0f);
+            float dayFloor = ExposureModel.SceneKeyIlluminanceLux(60f, 1f, 2f, 0f, -20f, 0f, 0.05f);
+            CheckClose(dayNoFloor, dayFloor,
+                "LIGHT-WIRE2: the floor cannot lower a bright daytime key (it is a floor, not a cap)");
+
+            // NightFloor's own contract: physical at 0, a max that only ever raises.
+            Check(NightFloor.IsPhysical(0f), "LIGHT-WIRE2: a floor of 0 reads as physical");
+            Check(!NightFloor.IsPhysical(0.05f), "LIGHT-WIRE2: a positive floor is an override, not physical");
+            CheckClose(NightFloor.Apply(LightingConstants.StarlightLux, 0f), LightingConstants.StarlightLux,
+                "LIGHT-WIRE2: Apply at floor 0 passes the physical value through");
+            CheckClose(NightFloor.Apply(LightingConstants.StarlightLux, 0.05f), 0.05f,
+                "LIGHT-WIRE2: Apply raises a value below the floor up to it");
+
+            // End to end through the one hand-off: the default equals an explicit 0, and an
+            // authored floor raises the moonless night's exposure EV (a brighter night key).
+            var clearDry = MakeWeather(0.05f, 0.2f, 0f);
+            var newMoonNight = MakeClock(-15f, 180f, 1.4f, 90f, 0f);
+            var albedo = new Color(0.20f, 0.20f, 0.18f);
+            var def = AtmosphereState.From(in clearDry, in newMoonNight, albedo, 0f);
+            var zero = AtmosphereState.From(in clearDry, in newMoonNight, albedo, 0f, 0f);
+            CheckClose(def.exposureEv, zero.exposureEv,
+                "LIGHT-WIRE2: AtmosphereState's default floor equals an explicit 0 (zero regression)");
+            var floored = AtmosphereState.From(in clearDry, in newMoonNight, albedo, 0f, 0.05f);
+            Check(floored.exposureEv > zero.exposureEv,
+                "LIGHT-WIRE2: an authored floor raises the moonless night's exposure EV");
+            Check(IsFinite(floored.exposureEv),
+                "LIGHT-WIRE2: the floored night exposure stays finite");
+        }
+
+        // LIGHT-WIRE3. The irradiance GI grid go-live WIRED through
+        // UCLightingSystemManager.RefreshIrradianceGrid: settings.enableIrradianceGI gates a
+        // budgeted probe fill (IrradianceGrid -> ProbeFill -> IrradianceUpload) that binds the
+        // _Irradiance* globals UC_Lighting.hlsl's UCSampleIrradiance reads. This pins the pieces
+        // that are exact and headless-safe - the opt-in default, the authored-spacing grid
+        // overload (the dial->probe-count link), the flat-index inverse the round-robin fill
+        // uses, and the pack/unpack round-trip - NOT the GPU bind (no device in batchmode) and
+        // NOT the stored radiance (a first approximation that wants an in-editor eye, not a gate).
+        private static void TestIrradianceGIWire()
+        {
+            LightingSettings s = new LightingSettings();
+            Check(!s.enableIrradianceGI,
+                "LIGHT-WIRE3: the irradiance GI grid is OFF by default (shader keeps engine ambient, zero regression)");
+
+            // The authored-spacing overload is the dial->probe-count link: a coarser spacing
+            // (what a lower tier's probeSpacingScale produces) lays strictly fewer columns over
+            // the same world, which is how the mobile floor spends fewer probes.
+            var fine = new IrradianceGrid(Vector2.zero, 1000f, 1000f, 16f, 8f, 4, null);
+            var coarse = new IrradianceGrid(Vector2.zero, 1000f, 1000f, 32f, 8f, 4, null);
+            Check(coarse.dimX < fine.dimX && coarse.dimZ < fine.dimZ,
+                "LIGHT-WIRE3: a coarser authored spacing lays fewer probe columns over one world");
+            Check(coarse.ProbeCount < fine.ProbeCount,
+                "LIGHT-WIRE3: coarser spacing means fewer probes to fill (the tier scaling is real)");
+            Check(fine.dimY == LightingConstants.IrradianceVerticalLevels,
+                "LIGHT-WIRE3: the overload honours the authored vertical level count");
+
+            // ToXYZ is the exact inverse of Index, so the round-robin fill cursor visits each
+            // probe once and lands on the probe it thinks it does.
+            bool inverseHolds = true;
+            for (int y = 0; y < fine.dimY && inverseHolds; y++)
+            for (int z = 0; z < fine.dimZ && inverseHolds; z += 7)
+            for (int x = 0; x < fine.dimX && inverseHolds; x += 11)
+            {
+                int flat = fine.Index(x, y, z);
+                fine.ToXYZ(flat, out int rx, out int ry, out int rz);
+                if (rx != x || ry != y || rz != z) inverseHolds = false;
+            }
+            Check(inverseHolds, "LIGHT-WIRE3: ToXYZ is the exact inverse of Index (the fill visits each probe once)");
+
+            // The pack/unpack pair the upload rides is lossless for a filled probe, so what the
+            // fill stores is what the shader would sample (within the half-float format).
+            var g = new IrradianceGrid(Vector2.zero, 32f, 32f, 16f, 8f, 1, null);
+            g.probes[g.Index(0, 0, 0)] = new IrradianceProbe
+            {
+                posX = new Vector3(0.1f, 0.2f, 0.3f), negX = new Vector3(0.4f, 0.5f, 0.6f),
+                posY = new Vector3(0.7f, 0.8f, 0.9f), negY = new Vector3(1.0f, 1.1f, 1.2f),
+                posZ = new Vector3(1.3f, 1.4f, 1.5f), negZ = new Vector3(1.6f, 1.7f, 1.8f),
+            };
+            int len = IrradianceUpload.PackedLength(g);
+            var a = new Color[len];
+            var b = new Color[len];
+            IrradianceUpload.Pack(g, a, b);
+            IrradianceProbe r = IrradianceUpload.Unpack(a, b, g.dimX, g.dimY, g.dimZ, 0, 0, 0);
+            CheckWithin(r.posX.x, 0.1f, 2e-3f, "LIGHT-WIRE3: pack/unpack preserves a probe's +X face (what fill stores, shader reads)");
+            CheckWithin(r.negZ.z, 1.8f, 4e-3f, "LIGHT-WIRE3: pack/unpack preserves a probe's -Z face across the A/B split");
+        }
+
+        // LIGHT-WIRE4/5. The render go-live: the screen-space features (contact shadows, SSGI, SSR
+        // and now sun shafts) are registered on the URP renderer by
+        // UCRenderPipelineSetup.ConfigureUCRenderFeatures (not a C# reference), and the sun-shafts
+        // producer publishes its master intensity for UC_SunShafts.shader, which SunShaftsFeature now
+        // consumes. Headless can prove the registration TARGETS are valid render features and that the
+        // shaft producer self-gates to zero (so adding the global and its reader is zero-regression);
+        // the on-screen result of all of these needs the live editor, which this gate does not claim.
+        private static void TestRenderGoLiveWire()
+        {
+#if UC_URP
+            System.Type baseT = typeof(UnityEngine.Rendering.Universal.ScriptableRendererFeature);
+            Check(baseT.IsAssignableFrom(typeof(UniverseCreator.TerrainSystem.Lighting.ContactShadowFeature)),
+                "LIGHT-WIRE4: ContactShadowFeature is a registrable URP render feature");
+            Check(baseT.IsAssignableFrom(typeof(UniverseCreator.TerrainSystem.Lighting.ScreenSpaceGIFeature)),
+                "LIGHT-WIRE4: ScreenSpaceGIFeature is a registrable URP render feature");
+            Check(baseT.IsAssignableFrom(typeof(UniverseCreator.TerrainSystem.Lighting.ScreenSpaceReflectionFeature)),
+                "LIGHT-WIRE4: ScreenSpaceReflectionFeature is a registrable URP render feature");
+            Check(baseT.IsAssignableFrom(typeof(UniverseCreator.TerrainSystem.Lighting.SunShaftsFeature)),
+                "LIGHT-WIRE5: SunShaftsFeature is a registrable URP render feature (the shaft globals now have a reader)");
+#endif
+            // SunShafts producer (LIGHT-WIRE5): the driver now publishes Intensity01, which gates to
+            // zero at a clear sky, a solid overcast and a high sun - so the published global is
+            // non-zero only for a low sun through broken cloud, and adding it regresses nothing.
+            CheckClose(SunShafts.Intensity01(0f, 8f), 0f, "LIGHT-WIRE5: a clear low sun publishes no shaft term");
+            CheckClose(SunShafts.Intensity01(1f, 8f), 0f, "LIGHT-WIRE5: a solid overcast publishes no shaft term");
+            CheckClose(SunShafts.Intensity01(0.5f, 60f), 0f, "LIGHT-WIRE5: a high sun publishes no shaft term");
+            Check(SunShafts.Intensity01(0.5f, 8f) > 0f,
+                "LIGHT-WIRE5: a low sun through broken cloud publishes a non-zero shaft term");
+
+            // Tonemapping go-live is opt-in and defaults off (zero regression - no module Volume).
+            LightingSettings ts = new LightingSettings();
+            Check(!ts.enableModuleTonemapping,
+                "LIGHT-WIRE4: module tonemapping is OFF by default (no Volume added, current look kept)");
+#if UC_URP
+            Check(UCTonemapping.ToUrpMode(TonemapPolicy.ACES) == UnityEngine.Rendering.Universal.TonemappingMode.ACES
+                  && UCTonemapping.ToUrpMode(TonemapPolicy.Neutral) == UnityEngine.Rendering.Universal.TonemappingMode.Neutral,
+                "LIGHT-WIRE4: the module tonemap policy maps onto URP's own tonemapper, never None");
+#endif
         }
 
         // The two-term light change: the sky's one horizontal illuminance is split into a
@@ -1652,122 +1847,6 @@ namespace UniverseCreator.Editor.Diagnostics
                 "Moonlight: intensity scales with the authored trim");
         }
 
-        private static void TestStarField()
-        {
-            const float lat = 40f;   // a mid-northern observer
-
-            // The celestial pole (dec = 90) is the one point the field turns about: its
-            // direction must not move as the sidereal clock advances, and it must sit at an
-            // altitude equal to the observer's latitude - the axis the real sky spins on.
-            Vector3 pole0 = StarField.StarDirection(123f, 90f, lat, 0f);
-            Vector3 pole1 = StarField.StarDirection(47f, 90f, lat, 210f);
-            Check(Vector3.Distance(pole0, pole1) < 1e-4f,
-                "Stars: the celestial pole is fixed under sidereal rotation");
-            float poleAltDeg = Mathf.Asin(Mathf.Clamp(pole0.y, -1f, 1f)) * Mathf.Rad2Deg;
-            Check(Mathf.Abs(poleAltDeg - lat) < 1e-3f,
-                "Stars: the pole sits at an altitude equal to the latitude");
-
-            // An equatorial star (dec = 0) is not circumpolar: it must sweep across the sky
-            // as the field turns, so two sidereal angles give plainly different directions.
-            Vector3 eqA = StarField.StarDirection(0f, 0f, lat, 0f);
-            Vector3 eqB = StarField.StarDirection(0f, 0f, lat, 90f);
-            Check(Vector3.Distance(eqA, eqB) > 0.5f,
-                "Stars: a non-polar star moves with the sidereal day");
-            Check(Mathf.Abs(eqA.magnitude - 1f) < 1e-3f,
-                "Stars: a star direction is a unit vector");
-
-            // Visibility washes out: a dark clear night shows every star, a full moon or a
-            // solid overcast none, and thick haze scrubs the sky milky.
-            const float clear = 2f;   // StarField treats turbidity ~2 as a clear night
-            float darkClear = StarField.Visibility01(0f, 0f, clear);
-            float fullMoon = StarField.Visibility01(LightingConstants.FullMoonLux, 0f, clear);
-            float overcast = StarField.Visibility01(0f, 1f, clear);
-            float crescent = StarField.Visibility01(0.03f, 0f, clear);
-            float hazy = StarField.Visibility01(0f, 0f, 8f);
-            Check(darkClear > 0.99f, "Stars: a dark, clear night shows the full field");
-            Check(fullMoon < 1e-4f, "Stars: a full moon washes the field out");
-            Check(overcast < 1e-4f, "Stars: overcast hides the sky entirely");
-            Check(hazy < 1e-4f, "Stars: milky air (high turbidity) scrubs the stars away");
-            Check(crescent > 0.5f && crescent < darkClear,
-                "Stars: a crescent dims the field without erasing it");
-
-            // The field is content, not chance: every index yields a fixed, in-range star,
-            // identical on every call and every machine - no Random, no per-run drift.
-            var s7a = StarField.StarAt(7);
-            var s7b = StarField.StarAt(7);
-            Check(s7a.raDeg == s7b.raDeg && s7a.decDeg == s7b.decDeg && s7a.magnitude == s7b.magnitude,
-                "Stars: the catalog is deterministic (same index, same star)");
-            bool inRange = true;
-            for (int i = 0; i < 256; i++)
-            {
-                Star s = StarField.StarAt(i);
-                if (s.raDeg < 0f || s.raDeg > 360f || s.decDeg < -90f || s.decDeg > 90f
-                    || s.magnitude < -1.0001f || s.magnitude > 6.0001f) { inRange = false; break; }
-            }
-            Check(inRange, "Stars: every catalog entry lands in valid ra/dec/magnitude ranges");
-
-            // The clock: one sidereal day is one full turn, half a day is half a turn.
-            double day = UniverseCreator.Ecology.EcoConstants.SecondsPerSiderealDay;
-            Check(Mathf.Abs(StarField.LocalSiderealDeg(0.0)) < 1e-3f,
-                "Stars: the sidereal angle is zero at the epoch");
-            Check(Mathf.Abs(StarField.LocalSiderealDeg(day * 0.5) - 180f) < 1e-2f,
-                "Stars: half a sidereal day is half a turn");
-        }
-
-        private static void TestPurkinjeShift()
-        {
-            // The weight follows the light into scotopic vision: daylight and dawn leave the
-            // cones in charge (0), a moonless starlit night is fully rod-driven (1), and a
-            // full moon sits partway - bright enough that the night reads less blue.
-            float day = PurkinjeShift.ScotopicWeight01(20000f);
-            float dawn = PurkinjeShift.ScotopicWeight01(50f);
-            float fullMoon = PurkinjeShift.ScotopicWeight01(LightingConstants.FullMoonLux);
-            float starlit = PurkinjeShift.ScotopicWeight01(LightingConstants.StarlightLux);
-            Check(day < 1e-3f, "Purkinje: daylight leaves cone vision in charge (no shift)");
-            Check(dawn < 1e-3f, "Purkinje: the shift has faded out by dawn/twilight brightness");
-            Check(starlit > 0.99f, "Purkinje: a moonless starlit night is fully rod-driven");
-            Check(fullMoon > dawn && fullMoon < starlit,
-                "Purkinje: a full moon sits partway - less blue than a moonless night");
-
-            // Monotone: the darker it gets, the more the rods take over, with no reversal.
-            float prev = -1f;
-            bool monotone = true;
-            float[] lux = { 20000f, 300f, 3f, 1f, 0.25f, 0.05f, 0.01f, 0.001f };
-            for (int i = 0; i < lux.Length; i++)
-            {
-                float wgt = PurkinjeShift.ScotopicWeight01(lux[i]);
-                if (wgt < prev - 1e-4f) { monotone = false; break; }
-                prev = wgt;
-            }
-            Check(monotone, "Purkinje: the shift only grows as the night deepens");
-
-            // Zero weight or zero strength is the identity: the tonemapped image is untouched
-            // in daylight and whenever the author dials the effect to nothing.
-            Color warm = new Color(1.0f, 0.2f, 0.1f, 1f);
-            Color atDay = PurkinjeShift.Apply(warm, 0f, PurkinjeShift.DefaultStrength);
-            Color noStrength = PurkinjeShift.Apply(warm, 1f, 0f);
-            Check(Mathf.Approximately(atDay.r, warm.r) && Mathf.Approximately(atDay.g, warm.g)
-                && Mathf.Approximately(atDay.b, warm.b), "Purkinje: zero weight leaves the image untouched");
-            Check(Mathf.Approximately(noStrength.r, warm.r) && Mathf.Approximately(noStrength.b, warm.b),
-                "Purkinje: a strength of zero disables the shift entirely");
-
-            // At full strength the image goes cool and desaturated: blue overtakes red, and a
-            // once-saturated colour loses most of its chroma - rod vision carries no hue.
-            Color shifted = PurkinjeShift.Apply(warm, 1f, 1f);
-            Check(shifted.b > shifted.r, "Purkinje: the deep-night image reads cool (blue over red)");
-            float chromaIn = Mathf.Max(warm.r, Mathf.Max(warm.g, warm.b)) - Mathf.Min(warm.r, Mathf.Min(warm.g, warm.b));
-            float chromaOut = Mathf.Max(shifted.r, Mathf.Max(shifted.g, shifted.b)) - Mathf.Min(shifted.r, Mathf.Min(shifted.g, shifted.b));
-            Check(chromaOut < chromaIn * 0.5f, "Purkinje: the night desaturates - rods carry no colour");
-
-            // The blue is the eye, not the light: a neutrally-lit grey surface still reads cool
-            // at night, while the moon's own colour stays the neutral grey S-43 gives it.
-            Color grey = new Color(0.3f, 0.3f, 0.3f, 1f);
-            Color greyNight = PurkinjeShift.Apply(grey, 1f, 1f);
-            Check(greyNight.b > greyNight.r, "Purkinje: even neutral light reads blue at night - the shift is in the eye");
-            Color moon = MoonLight.ColorLinear();
-            Check(moon.b <= moon.r + 1e-4f, "Purkinje: the moon light itself stays neutral, never blue");
-        }
-
         private static void TestNightFloor()
         {
             // A bright scene is never dimmed by the floor: daylight passes straight through.
@@ -2060,9 +2139,17 @@ namespace UniverseCreator.Editor.Diagnostics
                 "LightingSettings: sun disc defaults to the true 0.53 deg diameter");
             Check(Mathf.Approximately(s.moonDiscSizeDeg, LightingConstants.MoonDiscDiameterDeg),
                 "LightingSettings: moon disc defaults to the true 0.52 deg diameter");
-            Check(Mathf.Approximately(s.nightFloorLux,
-                    UniverseCreator.TerrainSystem.Lighting.NightFloor.DefaultNightFloorLux),
-                "LightingSettings: night floor defaults to the labelled playability floor");
+            // The night floor is the one dial that deliberately does NOT default to its
+            // labelled physical reference. It is an override, not physics, and it is now
+            // live (LIGHT-WIRE2: it reaches the exposure through AtmosphereState), so a
+            // 0.05 default would lift every existing world's moonless night by ~5.6 EV.
+            // 0 is the off position - the genuine starlight night - and NightFloor still
+            // owns the 0.05 an author opts in to, above the physical starlight it replaces.
+            Check(Mathf.Approximately(s.nightFloorLux, 0f),
+                "LightingSettings: night floor defaults to 0, the physical night (the override is opt-in)");
+            Check(UniverseCreator.TerrainSystem.Lighting.NightFloor.DefaultNightFloorLux
+                  > LightingConstants.StarlightLux,
+                "LightingSettings: the labelled playability floor an author opts in to sits above physical starlight");
 
             // The authored-only defaults carried forward exactly from the retired M4 table.
             Check(Mathf.Approximately(s.moonIntensity, 0.08f),

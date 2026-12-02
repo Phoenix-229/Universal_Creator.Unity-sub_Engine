@@ -51,7 +51,7 @@ namespace UniverseCreator.Editor.Utilities
     /// Commits a finished SurfaceProduct to a Material, a TerrainLayer array and
     /// any baked maps. Main thread and editor only.
     /// </summary>
-    public static class UCTextureGraphApplier
+    public static partial class UCTextureGraphApplier
     {
         /// <summary>Suffix for generated TerrainLayer assets, so they are findable.</summary>
         private const string LayerSuffix = "_Layer";
@@ -70,12 +70,42 @@ namespace UniverseCreator.Editor.Utilities
         /// produces exactly that, and this returns false without touching
         /// anything rather than making an empty material.
         /// </summary>
-        /// <returns>True if a material was written.</returns>
+        /// <param name="outputs">Evaluated material description; null, empty or UC-T02-01 obsolete/foreign assigned identities are rejected.</param>
+        /// <param name="terrain">Target terrain; may be null for an unowned material-only bake.</param>
+        /// <returns>True if a material was written; false on rejection or unavailable material/folder.</returns>
+        /// <exception cref="System.InvalidOperationException">UC-T02-06: admitted texture bytes exceed the budget or a generated asset conflicts with authored data.</exception>
         public static bool Apply(OutputBag outputs, UnityEngine.Terrain terrain)
         {
+            var world = terrain != null ? terrain.GetComponentInParent<UniverseCreator.TerrainSystem.UniverseCreatorObject>(true) : null; // UC-T07-09: inactive accepted terrain keeps its world and memory authority.
+            return Apply(outputs, terrain, world != null ? world.ProductMemory : null);
+        }
+
+        // UC-T02-06: the window also supplies a budget when applying to a standalone Unity terrain.
+        internal static bool Apply(OutputBag outputs, UnityEngine.Terrain terrain, ProductMemoryBudget memory)
+            => Apply(outputs, terrain, memory, out _); // UC-T05-06: preserve callers while exposing the persisted descriptor to accepted-product publication.
+
+        internal static bool Apply(OutputBag outputs, UnityEngine.Terrain terrain, ProductMemoryBudget memory, out SurfaceProduct appliedSurface)
+        {
+            appliedSurface = null;
+            // UC-T02-01: reject stale or foreign material publication before any native resource allocation or asset write.
+            if (outputs != null && outputs.RunId.IsAssigned)
+            {
+                var world = terrain != null ? terrain.GetComponentInParent<UniverseCreator.TerrainSystem.UniverseCreatorObject>(true) : null; // UC-T07-09: inactive terrain still requires the current owning run.
+                if (world == null || !world.GenerationScheduler.IsCurrent(outputs.RunId)) return false;
+            }
             if (outputs == null || outputs.surface == null) return false;
 
-            SurfaceProduct surface = outputs.surface;
+            outputs.surface.ValidateTextureChannels(); // UC-T07-02: reject explicit semantic errors before creating assets or mutating a renderer.
+            if (outputs.surface.ShaderOutput != null && (int)outputs.surface.ShaderOutput.Target != outputs.surfaceShaderTarget)
+                throw new System.ArgumentException("UC-T07-02: material output target differs from its captured shader contract.");
+
+            SurfaceProduct surface = outputs.surface.Copy(); // UC-T02-06/T01-12: persistent bindings belong to this consumer, not the cached graph descriptor.
+            // UC-T07-11: validate coordinates and admit continuous control resampling before assets or native terrain state change.
+            bool writeCoverage = SurfaceCoverageSampling.HasCoverage(surface.splat);
+            if (writeCoverage && (!outputs.surfaceWriteLayers || terrain == null || terrain.terrainData == null))
+                throw new System.ArgumentException("Authored surface membership requires Write Terrain Layers and a bound terrain.");
+            using ProductMemoryBudget.Lease coverageMemory = writeCoverage ? memory?.Reserve(CoverageBytes(surface, terrain.terrainData), 0) : null;
+            float[,,] coverage = writeCoverage ? BuildCoverage(surface, terrain.terrainData, terrain.transform.position) : null;
             string folder = EnsureFolder(ShaderOutputNode.SanitiseFolder(outputs.surfaceOutputFolder));
             if (folder == null) return false;
 
@@ -87,13 +117,15 @@ namespace UniverseCreator.Editor.Utilities
                 surface);
 
             if (material == null) return false;
+            ShaderOutputDescriptor.ValidateProperties(surface, material.shader, outputs.surfaceShaderTarget == (int)ShaderTarget.ExistingMaterial);
+            PersistGeneratedTextures(surface, material, folder, memory); // UC-T02-06: renderer references survive release of evaluation-owned native textures.
 
             // Order matters. Baked maps and gradients write texture properties, so
             // they must land before the property bag is flushed - otherwise a
             // texture the graph baked this pass would be overwritten by the
             // reference the bag still holds from the last one.
-            ApplyBakedMaps(surface, material, folder);
-            ApplyGradients(surface, material, folder);
+            ApplyBakedMaps(surface, material, folder, memory);
+            ApplyGradients(surface, material, folder, memory);
             ApplyProperties(surface, material);
 
             // Keywords last, and through the shader GUI's own sync, so a material
@@ -105,22 +137,85 @@ namespace UniverseCreator.Editor.Utilities
             if (terrain != null && terrain.terrainData != null)
             {
                 if (outputs.surfaceWriteLayers && surface.splat != null)
-                    ApplyTerrainLayers(surface, terrain.terrainData, folder);
+                    ApplyTerrainLayers(surface, terrain.terrainData, folder, memory);
+                if (coverage != null) terrain.terrainData.SetAlphamaps(0, 0, coverage); // UC-T07-11: continuous independently normalized weights reach Unity's final control texture.
 
                 if (surface.vegetationTintSet)
                     ApplyVegetationTint(surface, terrain.terrainData);
 
                 terrain.materialTemplate = material;
+                var binding = terrain.GetComponentInParent<UniverseCreator.TerrainSystem.UCWorldGraphBindings>(true);
+                binding?.RegisterTextureQuality(terrain); // UC-T07-11: explicit Apply admits the runtime consumer; later measured tiers only change its scalar property block.
             }
 
             EditorUtility.SetDirty(material);
             ReportNotices(surface);
+            appliedSurface = surface; // UC-T05-06: only persisted asset references can outlive the evaluation tile.
             return true;
         }
 
         // ---------------------------------------------------------------------
         //  Material
         // ---------------------------------------------------------------------
+
+        private static int CoverageLayerCount(SurfaceProduct surface, TerrainData data)
+        {
+            int wanted = 0;
+            for (int i = 0; i < 4; i++) if (surface.splat.layers[i] != null && i < surface.maxLayers) wanted = i + 1;
+            if (wanted == 0) throw new System.ArgumentException("Surface membership requires at least one authored layer.");
+            return Mathf.Max(wanted, data.alphamapLayers);
+        }
+
+        private static long CoverageBytes(SurfaceProduct surface, TerrainData data)
+        {
+            long bytes = 128L + (long)data.alphamapWidth * data.alphamapHeight * (CoverageLayerCount(surface, data) + data.alphamapLayers) * sizeof(float);
+            if (bytes > 64L * 1024 * 1024) throw new System.ArgumentException("Surface control resampling exceeds its 64 MiB work envelope; lower alphamap resolution or publish smaller terrain cells.");
+            return bytes;
+        }
+
+        // UC-T39.1: inherited gaps and reserved channels retain their paint before TerrainLayer assignment.
+        // The authored slots share the remaining coverage in terrain-local sample order [z,x,layer].
+        internal static float[,,] BuildCoverage(SurfaceProduct surface, TerrainData data, Vector3 position)
+        {
+            CoverageBytes(surface, data);
+            SplatProduct splat = surface.splat; int count = CoverageLayerCount(surface, data), wanted = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                if (splat.layers[i] != null && i < surface.maxLayers) wanted = i + 1;
+                if (splat.coverage[i] != null)
+                {
+                    if (splat.layers[i] == null || i >= surface.maxLayers) throw new System.ArgumentException("Membership selects an absent or capped material layer.");
+                    SurfaceCoverageSampling.Validate(splat.coverage[i], position, data.size);
+                }
+            }
+            int width = data.alphamapWidth, height = data.alphamapHeight;
+            TerrainLayer[] existing = data.terrainLayers;
+            var inheritedSlots = new List<int>();
+            for (int i = 0; i < existing.Length; i++)
+                if (i >= wanted || (splat.layers[i] == null && existing[i] != null))
+                    inheritedSlots.Add(i);
+            float[,,] previous = inheritedSlots.Count > 0 ? data.GetAlphamaps(0, 0, width, height) : null;
+            var result = new float[height, width, count];
+            Vector3 size = data.size;
+            for (int z = 0; z < height; z++) for (int x = 0; x < width; x++)
+            {
+                float wx = position.x + x * size.x / Mathf.Max(1, width - 1);
+                float wz = position.z + z * size.z / Mathf.Max(1, height - 1);
+                Vector4 weights = SurfaceCoverageSampling.Weights(splat, wx, wz);
+                double reserved = 0;
+                foreach (int i in inheritedSlots)
+                {
+                    float value = previous[z, x, i];
+                    if (float.IsNaN(value) || float.IsInfinity(value) || value < 0) throw new System.ArgumentException("Reserved terrain coverage contains invalid membership.");
+                    result[z, x, i] = value; reserved += value;
+                }
+                if (reserved > 1) foreach (int i in inheritedSlots) result[z, x, i] = (float)(result[z, x, i] / reserved);
+                float remaining = (float)Mathf.Max(0, 1 - (float)reserved);
+                for (int i = 0; i < wanted; i++)
+                    if (splat.layers[i] != null) result[z, x, i] = weights[i] * remaining;
+            }
+            return result;
+        }
 
         /// <summary>
         /// Finds or creates the target material.
@@ -197,17 +292,7 @@ namespace UniverseCreator.Editor.Utilities
             int missing = 0;
             string firstMissing = null;
 
-            foreach (var kv in surface.floats)
-            {
-                if (!material.HasProperty(kv.Key)) { missing++; if (firstMissing == null) firstMissing = kv.Key; continue; }
-                material.SetFloat(kv.Key, kv.Value);
-            }
-
-            foreach (var kv in surface.colors)
-            {
-                if (!material.HasProperty(kv.Key)) { missing++; if (firstMissing == null) firstMissing = kv.Key; continue; }
-                material.SetColor(kv.Key, kv.Value);
-            }
+            ShaderOutputDescriptor.ApplyParameters(surface, material); // UC-T07-07: runtime/editor parameter updates share actual property/type validation.
 
             foreach (var kv in surface.textures)
             {
@@ -249,7 +334,7 @@ namespace UniverseCreator.Editor.Utilities
         /// still painted layer 2 - which is correct - but replacing the ARRAY with
         /// a shorter one silently discards the alpha channel's painting.
         /// </summary>
-        private static void ApplyTerrainLayers(SurfaceProduct surface, TerrainData data, string folder)
+        private static void ApplyTerrainLayers(SurfaceProduct surface, TerrainData data, string folder, ProductMemoryBudget memory)
         {
             SplatProduct splat = surface.splat;
 
@@ -286,15 +371,19 @@ namespace UniverseCreator.Editor.Utilities
                 // layer keeps channel i meaning channel i.
                 if (src == null)
                 {
-                    TerrainLayer gap = (existing != null && i < existing.Length && existing[i] != null)
-                        ? existing[i]
-                        : ResolveLayerAsset(folder, i, "Layer " + i);
+                    TerrainLayer gap = existing != null && i < existing.Length ? existing[i] : null;
+                    if (gap != null)
+                    {
+                        result[i] = gap; // UC-T39.1: an unconnected slot inherits its existing layer and paint.
+                        continue;
+                    }
+                    gap = ResolveLayerAsset(folder, i);
                     // A freshly minted gap layer has no diffuse, which Unity draws as its
                     // grey CHECKERBOARD. Dress it with the damp-earth stand-in so a
                     // positional gap reads as ground, not as a failed material.
                     if (gap.diffuseTexture == null)
                     {
-                        gap.diffuseTexture = FlatStandInAlbedo(DampEarth);
+                        gap.diffuseTexture = FlatStandInAlbedo(DampEarth, gap, folder, memory);
                         EditorUtility.SetDirty(gap);
                     }
                     SyncLayerNameToFile(gap);
@@ -302,12 +391,11 @@ namespace UniverseCreator.Editor.Utilities
                     continue;
                 }
 
-                TerrainLayer layer = (existing != null && i < existing.Length && existing[i] != null &&
-                                      AssetDatabase.Contains(existing[i]))
-                    ? existing[i]
-                    : ResolveLayerAsset(folder, i, src.name);
+                // UC-T39.1: neighbouring regions can start with the same palette asset.
+                // Write to this output folder's layer so a spatial bake can't change its neighbours.
+                TerrainLayer layer = ResolveLayerAsset(folder, i);
 
-                WriteLayer(layer, src, surface);
+                WriteLayer(layer, src, surface, folder, memory);
                 SyncLayerNameToFile(layer);
                 EditorUtility.SetDirty(layer);
                 result[i] = layer;
@@ -332,12 +420,10 @@ namespace UniverseCreator.Editor.Utilities
         /// <summary>
         /// Loads the generated TerrainLayer for a channel, or creates it.
         ///
-        /// Keyed by channel index and not by layer name: a user renaming a layer
-        /// in the graph must not orphan the asset the control map is painted
-        /// against. The name is written INTO the asset instead, so it shows
-        /// correctly in the paint tools without changing identity.
+        /// The output folder and channel index keep each region's layer stable across Apply
+        /// and graph layer renames. Unity's control maps use the same slot index.
         /// </summary>
-        private static TerrainLayer ResolveLayerAsset(string folder, int index, string displayName)
+        private static TerrainLayer ResolveLayerAsset(string folder, int index)
         {
             string path = folder + "/UC" + LayerSuffix + index + ".terrainlayer";
 
@@ -349,7 +435,7 @@ namespace UniverseCreator.Editor.Utilities
             // X does not match filename Y" whenever a saved asset's object name differs
             // from its file, and this file is keyed by channel index for a stable identity
             // (the control map is painted against it). SyncLayerNameToFile keeps the two
-            // equal on every reuse; displayName is kept only for call-site readability.
+            // equal on reuse.
             layer.name = "UC" + LayerSuffix + index;
             AssetDatabase.CreateAsset(layer, path);
             return layer;
@@ -379,14 +465,7 @@ namespace UniverseCreator.Editor.Utilities
         // biome path's TerrainBuilder.AutofillLayer. See TintIsAuthored below.
         private static readonly Color DampEarth = new Color(0.40f, 0.33f, 0.25f, 1f);
 
-        // Flat single-colour stand-in albedos, keyed by quantised colour so one 4x4 is
-        // shared by every layer and chunk that needs that colour. The colour is BAKED IN
-        // (the caller then leaves the diffuse remap neutral, or it would be squared); a
-        // coprime value walk over the 16 cells keeps it from resolving as a grid
-        // underfoot. HideAndDontSave, so a domain reload drops them and the null check
-        // rebuilds. This is the applier twin of TerrainBuilder.FlatTintTexture: without
-        // it, layer.diffuseTexture = null makes Unity draw its grey CHECKERBOARD.
-        [System.NonSerialized] private static Dictionary<int, Texture2D> s_flatStandIns;
+        // UC-T02-06: each persistent layer owns one reusable stand-in asset; tint edits cannot grow a static native cache.
 
         /// <summary>True when a tint is a real choice, not the AlbedoLayerNode default
         /// (Color.white) or an undefined black - either of which means "channel not
@@ -398,43 +477,48 @@ namespace UniverseCreator.Editor.Utilities
             return !nearWhite && !nearBlack;
         }
 
-        private static Texture2D FlatStandInAlbedo(Color colour)
+        private static Texture2D FlatStandInAlbedo(Color colour, TerrainLayer layer, string folder, ProductMemoryBudget memory)
         {
             colour.a = 1f;
-            if (s_flatStandIns == null) s_flatStandIns = new Dictionary<int, Texture2D>();
-
-            int key = QuantiseStandIn(colour);
-            Texture2D cached;
-            if (s_flatStandIns.TryGetValue(key, out cached) && cached != null) return cached;
-
             const int size = 4;
-            Texture2D tex = new Texture2D(size, size); // default: sRGB, RGBA32, mip chain
-            tex.name = "UC_FlatLayerStandIn";
-            tex.hideFlags = HideFlags.HideAndDontSave;
-            tex.filterMode = FilterMode.Bilinear;
-            tex.wrapMode = TextureWrapMode.Repeat;
-
-            Color[] px = new Color[size * size];
-            for (int i = 0; i < px.Length; i++)
+            using ProductMemoryBudget.Lease upload = memory?.Reserve(64 + size * size * 16L, 1024 + size * size * 12L);
+            string stem = "UC_StandIn_" + Hash128.Compute(AssetDatabase.GetAssetPath(layer));
+            string path = folder + "/" + stem + ".asset";
+            UnityEngine.Object existing = AssetDatabase.LoadMainAssetAtPath(path);
+            Texture2D tex = existing as Texture2D;
+            if (existing != null && (tex == null || System.Array.IndexOf(AssetDatabase.GetLabels(existing), GeneratedTextureLabel) < 0))
+                throw new System.InvalidOperationException("Stand-in output conflicts with an authored asset: " + path);
+            bool created = tex == null;
+            try
             {
-                // Two coprime strides over the 16 cells so value never lines up into a
-                // row or a checker; the walk rides on top of the baked colour.
-                float v = 0.92f + 0.05f * (i % 3) + 0.03f * (i % 5);
-                px[i] = new Color(colour.r * v, colour.g * v, colour.b * v, 1f);
+                if (created) tex = new Texture2D(size, size); // sRGB albedo, RGBA32, mip chain
+                tex.name = stem;
+                tex.filterMode = FilterMode.Bilinear;
+                tex.wrapMode = TextureWrapMode.Repeat;
+
+                Color[] px = new Color[size * size];
+                for (int i = 0; i < px.Length; i++)
+                {
+                    // Two coprime strides over the 16 cells so value never lines up into a
+                    // row or a checker; the walk rides on top of the baked colour.
+                    float v = 0.92f + 0.05f * (i % 3) + 0.03f * (i % 5);
+                    px[i] = new Color(colour.r * v, colour.g * v, colour.b * v, 1f);
+                }
+                tex.SetPixels(px);
+                tex.Apply();
+
+                if (created)
+                {
+                    AssetDatabase.CreateAsset(tex, path);
+                    AssetDatabase.SetLabels(tex, new[] { GeneratedTextureLabel });
+                }
+                else EditorUtility.SetDirty(tex);
+                return tex;
             }
-            tex.SetPixels(px);
-            tex.Apply();
-
-            s_flatStandIns[key] = tex;
-            return tex;
-        }
-
-        private static int QuantiseStandIn(Color c)
-        {
-            int r = Mathf.Clamp(Mathf.RoundToInt(c.r * 31f), 0, 31);
-            int g = Mathf.Clamp(Mathf.RoundToInt(c.g * 31f), 0, 31);
-            int b = Mathf.Clamp(Mathf.RoundToInt(c.b * 31f), 0, 31);
-            return (r << 10) | (g << 5) | b;
+            finally
+            {
+                if (created && tex != null && !AssetDatabase.Contains(tex)) UnityEngine.Object.DestroyImmediate(tex);
+            }
         }
 
         /// <summary>
@@ -447,7 +531,7 @@ namespace UniverseCreator.Editor.Utilities
         /// the difference between a graph that previews smoothly and one that
         /// stutters once a second.
         /// </summary>
-        private static void WriteLayer(TerrainLayer layer, LayerProduct src, SurfaceProduct surface)
+        private static void WriteLayer(TerrainLayer layer, LayerProduct src, SurfaceProduct surface, string folder, ProductMemoryBudget memory)
         {
             // The object name is synced to the asset's file stem by SyncLayerNameToFile
             // after this call (Unity warns when they differ), so it is not set from
@@ -467,7 +551,7 @@ namespace UniverseCreator.Editor.Utilities
                 // colour. The colour is baked in here, so the diffuse remap below stays at
                 // identity or it would be squared.
                 Color flat = TintIsAuthored(src.tint) ? (Color)src.tint : DampEarth;
-                diffuse = FlatStandInAlbedo(flat);
+                diffuse = FlatStandInAlbedo(flat, layer, folder, memory);
                 surface.Notice("Layer '" + src.name + "' has no albedo texture; painting as flat " +
                                (TintIsAuthored(src.tint) ? "colour." : "damp-earth ground (no tint set)."));
             }
@@ -561,7 +645,7 @@ namespace UniverseCreator.Editor.Utilities
         /// on the native side where the GC cannot see the pressure. Re-uploading
         /// into the existing object costs one SetPixels and allocates nothing.
         /// </summary>
-        private static void ApplyBakedMaps(SurfaceProduct surface, Material material, string folder)
+        private static void ApplyBakedMaps(SurfaceProduct surface, Material material, string folder, ProductMemoryBudget memory)
         {
             if (surface.bakedMaps.Count == 0) return;
 
@@ -575,42 +659,52 @@ namespace UniverseCreator.Editor.Utilities
                 int h = map.rect.size.z;
                 if (w <= 0 || h <= 0) continue;
 
+                // UC-T02-06: reserve upload/native demand before allocation; persisted assets then own their residency.
+                using ProductMemoryBudget.Lease upload = memory?.Reserve(64 + (long)w * h * 4, 1024 + (long)w * h * 2);
+
                 string path = folder + "/UC_Baked" + kv.Key.Replace("_", "") + ".asset";
                 Texture2D tex = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
 
-                bool created = false;
-                if (tex == null || tex.width != w || tex.height != h)
+                bool created = tex == null;
+                try
                 {
-                    // R8 and not RGBA32: these are single-channel masks, and a
-                    // quarter of the memory for exactly the same information.
-                    // Linear, because an occlusion factor is a multiplier and
-                    // running it through sRGB would darken it twice.
-                    tex = new Texture2D(w, h, TextureFormat.R8, false, true);
-                    tex.name = kv.Key;
-                    created = true;
-                }
+                    if (created)
+                    {
+                        // R8 and not RGBA32: these are single-channel masks, and a
+                        // quarter of the memory for exactly the same information.
+                        // Linear, because an occlusion factor is a multiplier and
+                        // running it through sRGB would darken it twice.
+                        tex = new Texture2D(w, h, TextureFormat.R8, false, true);
+                        tex.name = kv.Key;
+                    }
+                    else if ((tex.width != w || tex.height != h) && !tex.Reinitialize(w, h, TextureFormat.R8, false))
+                        throw new System.InvalidOperationException("Unable to resize the baked map: " + path);
 
-                Color32[] pixels = new Color32[w * h];
-                for (int i = 0; i < pixels.Length; i++)
+                    Color32[] pixels = new Color32[w * h];
+                    for (int i = 0; i < pixels.Length; i++)
+                    {
+                        byte v = (byte)Mathf.Clamp(Mathf.RoundToInt(map.arr[i] * 255f), 0, 255);
+                        pixels[i] = new Color32(v, v, v, 255);
+                    }
+
+                    tex.SetPixels32(pixels);
+                    tex.wrapMode = TextureWrapMode.Clamp;
+                    tex.filterMode = FilterMode.Bilinear;
+                    tex.Apply(false, false);
+
+                    if (created)
+                    {
+                        AssetDatabase.CreateAsset(tex, path);
+                    }
+                    else EditorUtility.SetDirty(tex);
+
+                    material.SetTexture(kv.Key, tex);
+                }
+                finally
                 {
-                    byte v = (byte)Mathf.Clamp(Mathf.RoundToInt(map.arr[i] * 255f), 0, 255);
-                    pixels[i] = new Color32(v, v, v, 255);
+                    // UC-T02-06: a failed asset write cannot orphan a new native texture; existing assets keep their identity.
+                    if (created && tex != null && !AssetDatabase.Contains(tex)) UnityEngine.Object.DestroyImmediate(tex);
                 }
-
-                tex.SetPixels32(pixels);
-                tex.wrapMode = TextureWrapMode.Clamp;
-                tex.filterMode = FilterMode.Bilinear;
-                tex.Apply(false, false);
-
-                if (created)
-                {
-                    Texture2D stale = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
-                    if (stale != null) AssetDatabase.DeleteAsset(path);
-                    AssetDatabase.CreateAsset(tex, path);
-                }
-                else EditorUtility.SetDirty(tex);
-
-                material.SetTexture(kv.Key, tex);
             }
         }
 
@@ -627,7 +721,7 @@ namespace UniverseCreator.Editor.Utilities
         /// first at the seam, which on an altitude gradient means the snow line
         /// gets a thin band of beach at the top of the mountain.
         /// </summary>
-        private static void ApplyGradients(SurfaceProduct surface, Material material, string folder)
+        private static void ApplyGradients(SurfaceProduct surface, Material material, string folder, ProductMemoryBudget memory)
         {
             if (surface.bakedGradients.Count == 0) return;
 
@@ -636,35 +730,43 @@ namespace UniverseCreator.Editor.Utilities
                 if (kv.Value == null) continue;
                 if (!material.HasProperty(kv.Key)) continue;
 
+                // UC-T02-06: LUT staging contributes to the same evaluation peak as packed/noise textures.
+                using ProductMemoryBudget.Lease upload = memory?.Reserve(64 + LutWidth * 16L, 1024 + LutWidth * 8L);
                 string path = folder + "/UC_Lut" + kv.Key.Replace("_", "") + ".asset";
                 Texture2D lut = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
 
-                bool created = false;
-                if (lut == null || lut.width != LutWidth || lut.height != 1)
+                bool created = lut == null;
+                try
                 {
-                    lut = new Texture2D(LutWidth, 1, TextureFormat.RGBA32, false, false);
-                    lut.name = kv.Key;
-                    created = true;
+                    if (created)
+                    {
+                        lut = new Texture2D(LutWidth, 1, TextureFormat.RGBA32, false, false);
+                        lut.name = kv.Key;
+                    }
+                    else if ((lut.width != LutWidth || lut.height != 1) && !lut.Reinitialize(LutWidth, 1, TextureFormat.RGBA32, false))
+                        throw new System.InvalidOperationException("Unable to resize the gradient LUT: " + path);
+
+                    Color[] row = new Color[LutWidth];
+                    for (int x = 0; x < LutWidth; x++)
+                        row[x] = kv.Value.Evaluate(x / (float)(LutWidth - 1));
+
+                    lut.SetPixels(row);
+                    lut.wrapMode = TextureWrapMode.Clamp;
+                    lut.filterMode = FilterMode.Bilinear;
+                    lut.Apply(false, false);
+
+                    if (created)
+                    {
+                        AssetDatabase.CreateAsset(lut, path);
+                    }
+                    else EditorUtility.SetDirty(lut);
+
+                    material.SetTexture(kv.Key, lut);
                 }
-
-                Color[] row = new Color[LutWidth];
-                for (int x = 0; x < LutWidth; x++)
-                    row[x] = kv.Value.Evaluate(x / (float)(LutWidth - 1));
-
-                lut.SetPixels(row);
-                lut.wrapMode = TextureWrapMode.Clamp;
-                lut.filterMode = FilterMode.Bilinear;
-                lut.Apply(false, false);
-
-                if (created)
+                finally
                 {
-                    Texture2D stale = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
-                    if (stale != null) AssetDatabase.DeleteAsset(path);
-                    AssetDatabase.CreateAsset(lut, path);
+                    if (created && lut != null && !AssetDatabase.Contains(lut)) UnityEngine.Object.DestroyImmediate(lut);
                 }
-                else EditorUtility.SetDirty(lut);
-
-                material.SetTexture(kv.Key, lut);
             }
         }
 
@@ -717,7 +819,7 @@ namespace UniverseCreator.Editor.Utilities
         /// because a null here is a clean skip and a bad path is an exception in
         /// the middle of a write.
         /// </summary>
-        private static string EnsureFolder(string folder)
+        internal static string EnsureFolder(string folder)
         {
             if (string.IsNullOrEmpty(folder) || !folder.StartsWith("Assets")) return null;
             if (AssetDatabase.IsValidFolder(folder)) return folder;

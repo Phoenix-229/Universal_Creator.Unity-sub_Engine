@@ -93,6 +93,26 @@ namespace UniverseCreator.Weather
                    / AtmoConstants.DaysPerCalendarYear;
         }
 
+        /// <summary>Seasonal solar phase at a fractional game day; zero is northern midwinter. The existing integer-day API remains unchanged.</summary>
+        /// <param name="dayOfYear">Calendar day, 1..365.</param>
+        /// <param name="secondsOfDay">Elapsed game seconds, 0..86400; the endpoint agrees with the following day's phase modulo one.</param>
+        /// <returns>Annual phase for the existing declination and lunar geometry, continuous through midnight and year rollover.</returns>
+        /// <exception cref="System.ArgumentOutOfRangeException">Invalid day or nonfinite/out-of-range seconds.</exception>
+        public static float WinterPhase01(int dayOfYear, double secondsOfDay)
+        {
+            ValidateSolarInstant(dayOfYear, secondsOfDay);
+            return (float)((dayOfYear + AtmoConstants.DeclinationDayOffset + secondsOfDay / AtmoConstants.SecondsPerDay)
+                / AtmoConstants.DaysPerCalendarYear);
+        }
+
+        private static void ValidateSolarInstant(int dayOfYear, double secondsOfDay)
+        {
+            if (dayOfYear < 1 || dayOfYear > AtmoConstants.DaysPerCalendarYear)
+                throw new System.ArgumentOutOfRangeException(nameof(dayOfYear));
+            if (double.IsNaN(secondsOfDay) || double.IsInfinity(secondsOfDay) || secondsOfDay < 0 || secondsOfDay > AtmoConstants.SecondsPerDay)
+                throw new System.ArgumentOutOfRangeException(nameof(secondsOfDay));
+        }
+
         // =====================================================================
         //  SECTION 2  -  SOLAR DECLINATION  (L-01)
         //
@@ -281,6 +301,20 @@ namespace UniverseCreator.Weather
             return AtmoConstants.EquationOfTimeSin2BMinutes * Mathf.Sin(b * RisingAndSettingCrossings)
                    - AtmoConstants.EquationOfTimeCosBMinutes * Mathf.Cos(b)
                    - AtmoConstants.EquationOfTimeSinBMinutes * Mathf.Sin(b);
+        }
+
+        /// <summary>Continuous solar-clock correction between the existing daily equation-of-time samples, including year rollover.</summary>
+        /// <param name="dayOfYear">Calendar day, 1..365.</param>
+        /// <param name="secondsOfDay">Elapsed game seconds, 0..86400.</param>
+        /// <returns>Minutes by which apparent solar time leads civil reference time.</returns>
+        /// <exception cref="System.ArgumentOutOfRangeException">Invalid day or nonfinite/out-of-range seconds.</exception>
+        public static float EquationOfTimeMinutes(int dayOfYear, double secondsOfDay)
+        {
+            ValidateSolarInstant(dayOfYear, secondsOfDay);
+            // UC midday repair: keep the retained approximation, but remove its midnight/year-boundary step.
+            int nextDay = dayOfYear == AtmoConstants.DaysPerCalendarYear ? 1 : dayOfYear + 1;
+            return Mathf.Lerp(EquationOfTimeMinutes(dayOfYear), EquationOfTimeMinutes(nextDay),
+                (float)(secondsOfDay / AtmoConstants.SecondsPerDay));
         }
 
         // =====================================================================
@@ -494,7 +528,24 @@ namespace UniverseCreator.Weather
         /// </summary>
         public static float LunarPhase01(int dayOfYear, int year, float epochOffsetDays)
         {
-            double absoluteDay = (double)year * AtmoConstants.DaysPerCalendarYear + dayOfYear;
+            return LunarPhase01(dayOfYear, year, epochOffsetDays, 0);
+        }
+
+        /// <summary>Continuous synodic phase, including fractional game days; 0 is new moon and 0.5 is full.</summary>
+        /// <param name="dayOfYear">Calendar day number, using the same epoch convention as the integer-day overload.</param>
+        /// <param name="year">Game calendar year.</param>
+        /// <param name="epochOffsetDays">Finite absolute day of the lunar epoch.</param>
+        /// <param name="secondsOfDay">Finite game seconds in 0..86400; 86400 agrees with the following midnight.</param>
+        /// <returns>Phase in [0,1), calculated in double before conversion to the shader/clock float.</returns>
+        /// <exception cref="System.ArgumentOutOfRangeException">Seconds or epoch are nonfinite, or seconds are outside the valid day.</exception>
+        public static float LunarPhase01(int dayOfYear, int year, float epochOffsetDays, double secondsOfDay)
+        {
+            // UC Scene/Play: integer-day astronomy made accelerated moons jump at midnight.
+            if (double.IsNaN(secondsOfDay) || double.IsInfinity(secondsOfDay) || secondsOfDay < 0 || secondsOfDay > AtmoConstants.SecondsPerDay)
+                throw new System.ArgumentOutOfRangeException(nameof(secondsOfDay));
+            if (float.IsNaN(epochOffsetDays) || float.IsInfinity(epochOffsetDays))
+                throw new System.ArgumentOutOfRangeException(nameof(epochOffsetDays));
+            double absoluteDay = (double)year * AtmoConstants.DaysPerCalendarYear + dayOfYear + secondsOfDay / AtmoConstants.SecondsPerDay;
             double sinceEpoch = absoluteDay - epochOffsetDays;
 
             double phase = sinceEpoch / AtmoConstants.SynodicMonthDays;
@@ -586,7 +637,20 @@ namespace UniverseCreator.Weather
         /// </summary>
         public static float LunarEclipticLatitudeDeg(int dayOfYear, int year)
         {
-            double absoluteDay = (double)year * AtmoConstants.DaysPerCalendarYear + dayOfYear;
+            return LunarEclipticLatitudeDeg(dayOfYear, year, 0);
+        }
+
+        /// <summary>Continuous lunar orbital latitude including fractional game days, using the existing draconic-month model.</summary>
+        /// <param name="dayOfYear">Calendar day number.</param>
+        /// <param name="year">Game calendar year.</param>
+        /// <param name="secondsOfDay">Finite game seconds in 0..86400.</param>
+        /// <returns>Ecliptic latitude in degrees within the model's orbital inclination.</returns>
+        /// <exception cref="System.ArgumentOutOfRangeException">Seconds are nonfinite or outside the valid day.</exception>
+        public static float LunarEclipticLatitudeDeg(int dayOfYear, int year, double secondsOfDay)
+        {
+            if (double.IsNaN(secondsOfDay) || double.IsInfinity(secondsOfDay) || secondsOfDay < 0 || secondsOfDay > AtmoConstants.SecondsPerDay)
+                throw new System.ArgumentOutOfRangeException(nameof(secondsOfDay));
+            double absoluteDay = (double)year * AtmoConstants.DaysPerCalendarYear + dayOfYear + secondsOfDay / AtmoConstants.SecondsPerDay;
             double sinceNode = absoluteDay - AtmoConstants.LunarNodeEpochAbsoluteDay;
 
             double nodePhase = sinceNode / AtmoConstants.DraconicMonthDays;
@@ -680,15 +744,18 @@ namespace UniverseCreator.Weather
             return WrapSignedDegrees(solarHourAngleDeg - elongationRaDeg);
         }
 
+        // UC celestial repair: reuse the same solar RA as the lunar hour angle; no second astronomical clock.
+        /// <summary>Returns local sidereal angle in degrees from the captured game solar hour angle and seasonal solar right ascension.</summary>
+        /// <param name="clock">Existing immutable game calendar, fractional time and solar geometry.</param>
+        /// <returns>0..360 degrees; uses the retained solar approximation, without proper motion or precession.</returns>
+        internal static float LocalSiderealAngleDeg(in ClockState clock) => WrapUnsignedDegrees(clock.hourAngleDeg +
+            RightAscensionDeg(SolarEclipticLongitudeDeg(WinterPhase01(clock.dayOfYear, clock.secondsOfDay)),
+                0, AtmoConstants.EarthAxialTiltDegrees));
+
         /// <summary>
         /// deg. Right ascension from ecliptic coordinates,
         /// tan a = (sin l cos e - tan b sin e) / cos l.
-        ///
-        /// Atan2 rather than Atan, because Atan collapses the four quadrants into
-        /// two and would fold the second half of the year onto the first. Tan of the
-        /// ecliptic latitude is safe here: the moon's is bounded by its orbital
-        /// inclination, five degrees, nowhere near the pole where the tangent runs
-        /// away.
+        /// Atan2 preserves all four quadrants; lunar latitude remains bounded away from the poles.
         /// </summary>
         private static float RightAscensionDeg(float eclipticLongitudeDeg,
                                                float eclipticLatitudeDeg,

@@ -7,10 +7,9 @@
 //
 //  WHY THE SPLIT IS DRAWN SO LOUDLY
 //  --------------------------------
-//  Wind and climate are live. Precipitation, cloud, fog and storms are declared
-//  and read by nothing. An inspector that presented all six identically would be
-//  telling the user that dragging the rain slider does something, and the twenty
-//  minutes they then spend working out why it does not is the cost.
+//  UC-T08-05: wind, climate and supported regional environment controls are live.
+//  Remaining unsupported cloud/accumulation/storm controls stay disabled with
+//  explicit diagnostics until their later Topic 8 task connects them.
 //
 //  So the placeholder sections are collapsed by default, drawn disabled, and say
 //  what they are. The wind section is open, live, and links straight to the
@@ -46,6 +45,7 @@ namespace UniverseCreator.Editor.Inspectors
         private static bool climateFoldout = true;
         private static bool presetsFoldout;
         private static bool plannedFoldout;
+        private static bool environmentFoldout = true; // UC-T08-05: supported runtime controls are no longer trapped in the disabled planned block.
 
         /// <summary>The archetype the presets row currently offers to apply.</summary>
         private static WeatherPresetKind presetChoice = WeatherPresetKind.TemperateOceanic;
@@ -65,7 +65,11 @@ namespace UniverseCreator.Editor.Inspectors
             "deriveTemperatureFromLatitude", "equatorTemperatureCelsius",
             "pauseTime", "timeScale", "startDayOfYear", "startHourOfDay",
             "latitudeDeg", "latitudeSpanDeg", "longitudeDeg", "standardMeridianDeg",
-            "axialTiltDeg", "northBearingDeg"
+            "clockReferenceMeridianDeg", "longitudeSpanDeg",
+            "axialTiltDeg", "northBearingDeg",
+            "enableRegionalWeather", "regionalWeatherSeed", "regionalSampleIntervalSeconds", "regionalSampleSpacingMetres", "enableLiveWeatherSim", "weatherDrivesWind",
+            "cloudCoverage", "rainIntensity", "snowIntensity", "surfaceWetness", "fogDensity", "visibilityMetres",
+            "simulateSurfaceResponse", "surfaceExposure01", "dryingSeconds"
         };
 
         private UnityEditor.Editor windEditor;
@@ -74,14 +78,17 @@ namespace UniverseCreator.Editor.Inspectors
 
         private void OnDisable()
         {
+            if (Utilities.WeatherEditModeDriver.PreviewOwner == Manager) Utilities.WeatherEditModeDriver.StopPreview(); // UC-T08-15: closing this inspector retires its temporary preview.
             // The nested editor is a real Object; leaking one per selection change
             // shows up as a slow drip of leaked editors in the profiler.
             if (windEditor != null) DestroyImmediate(windEditor);
             windEditor = null;
         }
 
+        /// <summary>Shows graph assignment for an unconfigured owning world; otherwise exposes the saved weather and clock controls.</summary>
         public override void OnInspectorGUI()
         {
+            if (UCInspectorUI.DrawMissingTerrainGraph(targets)) return; // UC repair 31: attached worlds require a terrain graph.
             UCWeatherSystemManager manager = Manager;
             if (manager == null) return;
 
@@ -106,6 +113,24 @@ namespace UniverseCreator.Editor.Inspectors
             presetsFoldout = Group(presetsFoldout, "Presets  (geography)",
                                    UCInspectorUI.HeaderGreen);
             if (presetsFoldout) DrawPresets(manager);
+
+            EditorGUILayout.Space(4);
+            environmentFoldout = Group(environmentFoldout, "Runtime Environment", UCInspectorUI.HeaderGreen);
+            if (environmentFoldout)
+            {
+                foreach (string name in new[] { "enableRegionalWeather", "regionalWeatherSeed", "regionalSampleIntervalSeconds", "regionalSampleSpacingMetres", "enableLiveWeatherSim", "weatherDrivesWind",
+                    "cloudCoverage", "rainIntensity", "snowIntensity", "surfaceWetness", "fogDensity", "visibilityMetres",
+                    "simulateSurfaceResponse", "surfaceExposure01", "dryingSeconds" })
+                    EditorGUILayout.PropertyField(serializedObject.FindProperty(name));
+                EditorGUILayout.HelpBox("Lighting Graph fields apply explicitly. Camera-near emitters read their bound world's rain/snow. Cameras inside this world, or the camera assigned as the World Graph Bindings observer, receive local visibility, wind and wetness; up to eight camera bindings are supported. Live weather edits refresh appearance without rebaking placement.", MessageType.Info);
+                if (!string.IsNullOrEmpty(manager.EnvironmentViewDiagnostic)) EditorGUILayout.HelpBox(manager.EnvironmentViewDiagnostic, MessageType.Warning);
+                EditorGUILayout.LabelField("Regional endpoint evaluations", manager.RegionalEndpointSamples.ToString()); // UC-T08-06: bounded cache diagnostics, never a claim of measured frame cost.
+                EditorGUILayout.LabelField("Stored surface cells (max 128)", manager.CachedSurfaceCells.ToString()); // UC-T08-09: sparse local storage, not a continent archive.
+                if (manager.simulateSurfaceResponse) EditorGUILayout.HelpBox("Surface stores use simulated seconds and reset on seeks or observation gaps over one hour. Exposure is authored; no automatic shelter geometry. Accepted river containment excludes submerged snow. Terrain materials need their existing Snow option enabled.", MessageType.Info);
+                var windOwner = manager.WindOrNull;
+                if (windOwner != null && windOwner.driveWindZone)
+                    EditorGUILayout.HelpBox("Unity's native tree wind affects the whole scene. Independent tree winds across different worlds require UC vegetation shaders with this native integration disabled.", MessageType.Info);
+            }
 
             EditorGUILayout.Space(4);
 
@@ -222,7 +247,37 @@ namespace UniverseCreator.Editor.Inspectors
             Field("pauseTime");
             Field("timeScale");
 
+            // UC-T08-15: day duration edits the existing rate, rather than storing a competing day-length authority.
+            float dayMinutes = 1440f / Mathf.Max(0.0001f, serializedObject.FindProperty("timeScale").floatValue);
+            float requestedMinutes = EditorGUILayout.DelayedFloatField(new GUIContent("Game day (real minutes)",
+                "Duration of 24 in-game hours in real minutes. Sets Time Scale = 1440 / minutes; independent of your computer's clock."), dayMinutes);
+            if (requestedMinutes != dayMinutes && requestedMinutes > 0 && !float.IsNaN(requestedMinutes) && !float.IsInfinity(requestedMinutes))
+            {
+                float rate = 1440f / requestedMinutes;
+                if (!float.IsInfinity(rate) && rate > 0) serializedObject.FindProperty("timeScale").floatValue = rate;
+            }
+            using (new EditorGUI.DisabledScope(EditorApplication.isPlayingOrWillChangePlaymode))
+            {
+                bool previewing = Utilities.WeatherEditModeDriver.PreviewOwner == manager;
+                if (GUILayout.Button(previewing ? "Stop Scene Day/Night Preview (restore time)" : "Start Scene Day/Night Preview"))
+                {
+                    serializedObject.ApplyModifiedProperties();
+                    if (previewing) Utilities.WeatherEditModeDriver.StopPreview();
+                    else Utilities.WeatherEditModeDriver.StartPreview(manager);
+                    serializedObject.Update();
+                }
+            }
+            EditorGUILayout.HelpBox("Scene preview uses the world's Lighting System, temporarily enables Scene lighting and skybox, and restores those settings and its starting time when stopped, saved or entering Play mode. In Play mode, Pause Time and Time Scale control gameplay. A separate always-on Directional Light can keep nights bright; assign your intended daylight source in LightingSystem > Time and Sun > Sun.", MessageType.Info);
+
             Field("startDayOfYear");
+
+            // UC-T08-02: calendar seeks use the same serialized owner and preserve the year during sunrise/noon scrubbing.
+            int calendarYear = EditorGUILayout.DelayedIntField(new GUIContent("Calendar year", "365-day model calendar, years 1…9999; civil display and solar geography share one instant."), clock.year);
+            if (calendarYear != clock.year && calendarYear >= 1 && calendarYear <= UCWeatherSystemManager.MaximumCalendarYear)
+            {
+                serializedObject.ApplyModifiedProperties(); Undo.RecordObject(manager, "Set world calendar year");
+                manager.SetCalendarTime(calendarYear, manager.DayOfYear, manager.LocalHour); EditorUtility.SetDirty(manager); serializedObject.Update();
+            }
 
             // The phase is the number the runtime reads; the name is here because
             // nobody can tell at a glance that 0.62 is autumn. The hemisphere is
@@ -241,6 +296,9 @@ namespace UniverseCreator.Editor.Inspectors
             EditorGUILayout.LabelField("Site", EditorStyles.boldLabel);
             Field("latitudeDeg");
             Field("latitudeSpanDeg");
+            Field("longitudeSpanDeg"); // UC-T08-10: explicit planar camera geography, zero spans retain a single-site sky.
+            Field("clockReferenceMeridianDeg");
+            Readout("Civil display hour", manager.CivilDisplayHour.ToString("0.00"));
 
             // W-05. Reported because the span is clamped at the poles: an author who
             // asks for 120 degrees around latitude 60 gets an arctic north edge and no
@@ -502,7 +560,7 @@ namespace UniverseCreator.Editor.Inspectors
         /// Moves the world clock and leaves the inspector's two views of it in step.
         ///
         /// The pending slider edits are pushed to the object first, then the clock is
-        /// moved through the manager's own SetTime, then the serialized copy is
+        /// moved through the manager's own SetCalendarTime, then the serialized copy is
         /// re-read so the sliders show where the clock actually went. Writing the two
         /// backing fields directly instead would leave the elapsed accumulator
         /// standing, and a world that had been open for a while would land at the
@@ -514,7 +572,7 @@ namespace UniverseCreator.Editor.Inspectors
             serializedObject.ApplyModifiedProperties();
 
             Undo.RecordObject(manager, "Set world clock to " + what);
-            manager.SetTime(dayOfYear, hourOfDay);
+            manager.SetCalendarTime(manager.Year, dayOfYear, Mathf.Repeat(hourOfDay, ClockState.HoursPerDay)); // UC-T08-02: do not reset an advanced calendar to year 1.
             EditorUtility.SetDirty(manager);
 
             serializedObject.Update();
@@ -548,7 +606,7 @@ namespace UniverseCreator.Editor.Inspectors
         public override bool RequiresConstantRepaint()
         {
             UCWeatherSystemManager m = Manager;
-            return m != null && !m.pauseTime && m.timeScale > 0f;
+            return m != null && (m.ClockIsRunning || Utilities.WeatherEditModeDriver.PreviewOwner == m);
         }
 
         private void Field(string propertyName)
@@ -676,10 +734,7 @@ namespace UniverseCreator.Editor.Inspectors
         private void DrawPlanned()
         {
             EditorGUILayout.HelpBox(
-                "These describe the weather module that is not written yet. They are " +
-                "saved on the component and read by nothing, so changing them has no " +
-                "effect on the scene. They are here so the module inherits the names, " +
-                "units and ranges the rest of the system already assumes.",
+                "These remaining controls are retained for later environment features; their consumers are not connected yet. Working climate, wind and runtime environment controls appear above.",
                 MessageType.Warning);
 
             // Disabled rather than hidden. Hiding them would leave a later reader

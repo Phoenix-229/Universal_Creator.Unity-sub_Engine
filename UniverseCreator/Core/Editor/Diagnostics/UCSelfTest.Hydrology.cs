@@ -204,6 +204,7 @@ namespace UniverseCreator.Editor.Diagnostics
 
                 worldGo.transform.position = Vector3.zero;
                 UniverseCreatorObject uc = worldGo.AddComponent<UniverseCreatorObject>();
+                terrainGo.transform.SetParent(worldGo.transform, true); // UC-T08-15: native ground belongs to the sampled world, as in production chunks.
                 uc.worldSizeKm = HydrologyTestWorldMetres / 1000f;
                 uc.maxHeightMeters = HydrologyTestHeightMetres;
                 // Chunk count is derived from size now: 2000 m world / 400 m tiles = 5x5,
@@ -275,6 +276,37 @@ namespace UniverseCreator.Editor.Diagnostics
                       + "material and no " + WaterSurfaceChild + " child, because RebuildSurface "
                       + "returns before creating it when not one quad of the footprint came out "
                       + "wet - silently, which is why the eye finds carved channels and no river");
+
+                // UC-T08-15: raising the target after carving must not turn a kept basin into a second body.
+                var retainedLakes = new List<UCWaterBody>();
+                foreach (var body in placed)
+                    if (body.kind == WaterBodyKind.Lake) { body.placementSaved = true; retainedLakes.Add(body); }
+                var overlap = typeof(HydrologyGenerator).GetMethod("LakeFootprintsOverlap",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                for (int retry = 0; retry < 2; retry++)
+                {
+                    int current = 0;
+                    foreach (var body in waterRoot.GetComponentsInChildren<UCWaterBody>(true))
+                        if (body.kind == WaterBodyKind.Lake) current++;
+                    node.targetLakeCount = current + 1;
+                    HydrologyGenerator.GenerateFromNode(uc, node);
+                    var shores = new List<(Vector2[] ring, Bounds bounds)>();
+                    bool valid = retainedLakes.Count > 0 && overlap != null, unique = true, retained = true;
+                    foreach (var body in waterRoot.GetComponentsInChildren<UCWaterBody>(true))
+                    {
+                        if (body.kind != WaterBodyKind.Lake) continue;
+                        if (!body.TryGetWorldFootprint(out Vector2[] ring, out Bounds bounds)) { valid = false; continue; }
+                        if (overlap != null)
+                            foreach (var shore in shores)
+                                unique &= !(bool)overlap.Invoke(null, new object[] { ring, bounds, shore.ring, shore.bounds });
+                        shores.Add((ring, bounds));
+                    }
+                    foreach (var body in retainedLakes)
+                        retained &= body != null && body.placementSaved && body.transform.IsChildOf(waterRoot);
+                    Check(valid && unique && shores.Count >= retainedLakes.Count,
+                        "UC-T08-15 native spawner retry " + retry + " accepts only disjoint lake footprints after terrain carving.");
+                    Check(retained, "UC-T08-15 native spawner retry " + retry + " preserves saved lake bodies and their identities.");
+                }
             }
             finally
             {

@@ -84,6 +84,7 @@ namespace UniverseCreator.Editor.Inspectors
             bool next = UCInspectorUI.Section(open, heading, accent);
             if (next != open) EditorPrefs.SetBool(FoldKey, next);
             if (!next) return;
+            DrawPlacementEvidence(v); // UC-T06-17: explicit bounded evidence also explains accepted empty regions.
 
             if (chunks <= 0)
             {
@@ -101,6 +102,38 @@ namespace UniverseCreator.Editor.Inspectors
         // =====================================================================
         //  COMMITTED - what the applier actually placed
         // =====================================================================
+
+        private static void DrawPlacementEvidence(UCVegetationSystemManager vegetation)
+        {
+            if (!GUILayout.Button("Explain placement stages")) return;
+            var world = vegetation.World;
+            if (world == null || world.Chunks == null)
+            { Debug.Log("[UC vegetation] No accepted chunk placement is available. Bind the world, ground and usable prototypes, then Run / Apply.", vegetation); return; }
+            var text = new System.Text.StringBuilder("UC-T06-17 accepted placement evidence; native/rendered totals remain in the committed registry.\n");
+            int rows = 0;
+            foreach (var region in world.Chunks.CaptureGraphVegetationRegions(world.GenerationScheduler.CurrentRun))
+            {
+                if (region.PriorOutputs == null) continue;
+                foreach (var entry in region.PriorOutputs.scatterSamplingReports)
+                {
+                    if (++rows > 256) break;
+                    var sample = entry.Value;
+                    text.AppendLine(region.Cell + " " + entry.Key + ": candidates " + sample.Candidates + "; spacing " + sample.SpacingRejected +
+                        "; density/mask " + sample.DensityRejected + "; invalid " + sample.InvalidDensityRejected + "; cap " + sample.CapRejected + "; emitted " + sample.Emitted);
+                }
+                foreach (var entry in region.PriorOutputs.vegetationPlacementReports)
+                {
+                    if (++rows > 256) break;
+                    var stage = entry.Value;
+                    text.AppendLine(region.Cell + " " + entry.Key + ": " + stage.Inputs + " -> " + stage.Outputs + " " + stage.Units +
+                        "; " + stage.AreaSquareMetres + " m²; " + stage.Guidance);
+                }
+                if (rows > 256) break;
+            }
+            if (rows == 0) text.AppendLine("No accepted stage report exists yet; Run / Apply the current graph to capture one.");
+            if (rows > 256) text.AppendLine("Report limited to 256 stage rows; inspect a smaller selected region for remaining evidence.");
+            Debug.Log(text.ToString(), vegetation);
+        }
 
         private static void DrawCommittedCounts(UCVegetationSystemManager v)
         {
