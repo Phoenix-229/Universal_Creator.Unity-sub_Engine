@@ -1,0 +1,48 @@
+# Android measurement register
+
+Every entry waits for a game build. Use the same build, world seed, route and test procedure when comparing runs. Record each device separately and identify its chosen quality tier and graphics API in the results notes.
+
+## Reference device
+
+The lowest reference device is Mwam's Redmi Note 14 4G. Xiaomi's global specification page lists the MediaTek Helio G99-Ultra, Mali-G57 MC2, LPDDR4X, UFS 2.2, 6 GB and 8 GB RAM variants, and Xiaomi HyperOS. Every specification is **UNVERIFIED on Mwam's device**. The installed Android version and RAM variant are unknown. The reported Android 14 base is **UNVERIFIED**. The owner supplied the codename `tanzanite`. It is **UNVERIFIED on the device** and Xiaomi's global specification page does not establish it. [Xiaomi Redmi Note 14 specifications](https://www.mi.com/global/product/redmi-note-14/specs/)
+
+The S8 audit loads model aliases from this documentation so they stay outside game source and assets.
+
+Mwam authorized a read-only identity check on the connected phone. **MEASURED**, using `adb shell getprop` and `/proc/meminfo`: Xiaomi model `24117RN76G`, device codename `tanzanite`, installed Android version `16`, MediaTek SoC `MT6789`, and `MemTotal` of 7,833,152 KiB of OS-visible RAM. This records device identity and capability reporting only. The retail RAM label, GPU and storage specifications remain **UNVERIFIED** on the handset. AM-02 stays open for the built game's capability and tier checks.
+
+**S8 reference terms** `Redmi`, `Note 14`, `tanzanite`, `Helio G99-Ultra`, `Mali-G57 MC2`
+
+## Checks and measurements
+
+| ID | Check or measurement | Origin | Why deferred | Steps | Metric | Pass criterion | Status | Result per device |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| AM-01 | Editor accelerator exclusion from Android players | Partner brief S6 and phone rules, UC_PERF_PLAN.md Phase 4 | waiting for the game build | Inspect Unity's Android build report and the packaged files for Editor assemblies, native libraries and accelerator references. Compare equivalent builds with and without the accelerator present in the workspace. | Included accelerator files and references, attributable installed bytes, runtime initialization and allocation | The Editor accelerator contributes zero files, installed bytes, startup work, allocations and per-frame work across the configured Android targets. | NOT DONE - waiting for game build | |
+| AM-02 | Reference-device identity and capability reporting | Partner brief reference device and adaptability | waiting for the game build | Record the actual model, codename, OS, RAM, chip and storage from the device. Compare what the game reports for CPU count, memory, GPU and graphics API with available device diagnostics. | Device identity, runtime capability readings and selected tier | The game selects a supported tier from inputs available on each device and handles missing inputs using the configured fallback. | NOT DONE - waiting for game build | |
+| AM-03 | Terrain detail and height preservation | Partner brief detail requirement, UC_PERF_PLAN.md Phases 3 and 4 | waiting for the game build | Export the same graph, seed and terrain settings with and without the Editor accelerator. Compare every height sample and inspect the exported world on the device. | Height hashes, sample counts, maximum height difference and placement differences | Every sample and its grid position match the baseline. The imported scene preserves the authored geometry and placements. | NOT DONE - waiting for game build | |
+| AM-04 | Frame time and quality tiers | Partner brief phone target, RCM frame budget and Topics T04–T07 | waiting for the game build | Capture a repeatable drive through city, highway and tunnel scenes by day and night. Repeat with each supported graphics API and capture CPU and GPU frame times with the selected tier. | Median and tail frame times, missed frame targets and selected tier | Frame times meet the budget defined by the selected tier. Quality follows the configured rules for the device capabilities. | NOT DONE - waiting for game build | |
+| AM-05 | Memory, texture residency and chunk streaming | Partner brief adaptability, RCM T04 and T05 | waiting for the game build | Drive across streaming boundaries and revisit earlier chunks. Capture process, graphics and texture memory, resident chunk count and memory after revisits. | Peak and steady memory as a fraction of available memory, live chunks and allocations across revisits | Memory stays within the configured fraction of device memory. Resident chunks follow the tier limit and memory returns to the expected budget after a revisit. | NOT DONE - waiting for game build | |
+| AM-06 | World loading and stream-in time | Partner brief adaptability and phone observations, RCM T04 and T08 | waiting for the game build | Measure cold and warm loads to the point where the same route is playable. Record times when new chunks become usable and any pauses in player control. | Time to playable world, chunk latency and pauses against the tier budget | Cold and warm loads and chunk admission fit the applicable settings budget. Input remains responsive at the selected frame target. | NOT DONE - waiting for game build | |
+| AM-07 | Thermal behavior and battery use | Partner brief Android measurement and adaptability | waiting for the game build | Run the same sustained route from comparable power and thermal conditions. Record battery and thermal readings available from the device, quality changes and frame times. | Energy per run or relative battery drain, thermal status and sustained frame time | The tier responds according to the configured thermal rules and meets its adjusted frame budget. Energy use stays within the game assembly budget for the same route. | NOT DONE - waiting for game build | |
+| AM-08 | Road asset, junction paint and night-lighting appearance | RCM Topics T05–T08 and T09-05 game assembly checks | waiting for the game build | Drive ordinary, divided and regional roads. Inspect crossings, stop bars and lane arrows at junctions from the driving camera. Check texture transitions, tunnel and street lights, glare, rails and other preset placement. Exercise dry and wet surfaces with the shipped physics materials. | Visual differences from approved references, marking legibility, misplaced presets and contact behavior against the active surface profile | The selected tier preserves required geometry, placement, marking legibility and contact behavior. Light, paint and texture appearance match the approved game-assembly reference for that tier. | NOT DONE - waiting for game build | |
+| AM-09 | Android build compatibility and rendered shader paths | RCM Topic T05 Android packaging, shader APIs and texture import | waiting for the game build | Build the game for its supported Android graphics APIs. Record shader variant counts, inspect texture formats and check the stock road, shoulder, marker and lighting paths in the built player. | Build and render diagnostics, retained variants and installed/resident asset bytes | Each supported API has a working shader path and uses a supported texture format. Retained variants and asset memory fit the selected build and tier budgets. | NOT DONE - waiting for game build | |
+| AM-10 | Complete game download size and on-disk world data | UC Task 37 Android planning, shared phone target | waiting for the game build | Build equivalent release candidates for each intended world size. Record Play Console download size by device configuration, installed size, on-demand data, and the build report's terrain and other content contributions. | Download, installed and on-demand bytes by device configuration and world profile | Download and installed bytes meet the project budgets configured for each release and world profile. | NOT DONE - waiting for game build | |
+| AM-11 | Terrain, lakes and lighting at the selected device tier | UC Task 37 visual acceptance, shared phone target | waiting for the game build | Replay the same camera routes and in-game times through terrain seams, river trenches, coasts and lakes. Compare daylight, twilight and the submerged camera with the approved references for each configured tier. | Differences in terrain samples, seams, water placement, visibility and appearance | The selected tier preserves the authored terrain samples, continuous seams and intended water placement. Lighting and underwater visibility match the approved visual targets for that tier. | NOT DONE - waiting for game build | |
+
+## Device results
+
+| Device model | Codename | Android version | Chip | RAM | Build ID | Date | Metric values | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+
+## How to run these later
+
+1. Build the same game revision, using the world, route, seed and settings recorded for the comparison. Collect build reports for AM-01 and AM-09.
+2. Record the device and selected settings. Keep cold, warm and sustained runs distinct and use the build's supported graphics APIs.
+3. Save the captures and compare them with the configured budgets or reference output. Add one row per device when measurements are available.
+
+## Adaptability checklist
+
+- Verify quality selection uses reported capabilities and editable rules.
+- Verify missing GPU, thermal and memory readings use the documented fallback.
+- Verify worker counts, chunk residency and upload limits follow the active tier's budgets.
+- Verify two different devices can choose different limits while reading the same world and retaining its terrain samples.
+- Verify the Android player contains only the runtime needed to load and play the world.
